@@ -27,6 +27,11 @@ func sharedPersonIdentityChecks() throws->[String:Any] {
     do {_=try decodeSharedPersonCandidates(JSONSerialization.data(withJSONObject:duplicate));preconditionFailure("duplicate ids accepted")}catch{}
     do {_=try decodeSharedPersonCandidates(Data(repeating:32,count:128*1024+1));preconditionFailure("oversized response accepted")}catch{}
     checks.append("unconfirmed_duplicate_and_oversized_responses_rejected")
+    precondition(misrecognitionWorthReporting(heard:"合成仁物",person:reference))
+    for heard in ["","  ","合成人物"," 合成人物 ","发言人 2","发言人","Speaker 3",String(repeating:"合",count:65)] {
+        precondition(!misrecognitionWorthReporting(heard:heard,person:reference),heard)
+    }
+    checks.append("only_real_spellings_other_than_the_name_are_reported")
     return ["checks":checks,"count":checks.count,"synthetic_only":true]
 }
 

@@ -454,6 +454,10 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
         let typed=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
         let name=voiceSpellings.first{$0.spelling.lowercased()==typed.lowercased()}?.name ?? typed
         let previous=owner.naming
+        // How 在场 wrote this name before the owner picked an ontology person; sent back once saved.
+        let heard=(speakerKey.flatMap{owner.naming.displayName(speaker:$0)?.value} ?? owner.naming.displayName(segment:openedSegment)?.value ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        let person=selectedPerson.flatMap{$0.name==name && misrecognitionWorthReporting(heard:heard,person:$0) ? $0:nil}
+        let confirmationsBefore=owner.naming.voiceConfirmations.count
         let continuousLearningEnabled=VoiceprintLearningPolicy().isEnabled
         if let key=speakerKey {
             // Everyone already under this name moves together, so a correction reaches them all.
@@ -470,6 +474,7 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
             owner.cancelPendingVoiceprintMemory()
         }else {guard owner.naming.confirmSegments(ids,name:name,person:selectedPerson,learn:continuousLearningEnabled && learningAllowed && learn.state == .on) else{return}}
         let revision=owner.naming.correctionRevision
+        let operation=owner.naming.voiceConfirmations.count>confirmationsBefore ? owner.naming.voiceConfirmations.last!.id:UUID().uuidString
         let savedSession=session,savedDraftKey=draftKey,savedCache=owner.currentCacheID,savedGeneration=owner.meetingDocumentGeneration
         let turnCount=speakerKey.map{key in owner.readingTurns().filter{turn in turn.parts.contains{owner.naming.key(segment:$0.0)==key}}.count} ?? 0
         quickSaveInFlight=quickCandidate != nil || speakerKey != nil;confirm.isEnabled=false;field.isEnabled=false;scope.isEnabled=false;learn.isEnabled=false;reject.isEnabled=false;changeName.isEnabled=false;showQuickStatus("正在保存…");stopQuickPreview();owner.refreshQuickVoiceCandidate()
@@ -483,6 +488,7 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
                 if self?.quickCandidate != nil,let cache=savedCache,owner.naming.correctionRevision==revision {owner.quickVoiceUndoScope=(savedSession,cache,savedGeneration,revision)}
                 let confirmation=self?.speakerKey != nil ? "已改为「"+name+"」：本场 \(turnCount) 轮，后面的发言也会用这个名字":self?.fromLine==true ? "这段已改为「"+name+"」，其他发言不变":self?.quickCandidate==nil ? "姓名已保存":name+" · 已确认"
                 self?.popover.close();owner.showTransientFeedback(confirmation,nameUndo:true);owner.refreshOpenSpeakerReview();owner.reloadLibraryAfterVoiceprintNameWrite()
+                if let person {SharedPersonIdentityService(root:owner.root).reportMisrecognition(person:person,heard:heard,session:savedSession,operation:operation)}
             case .failure:
                 if owner.naming.correctionRevision==revision {owner.naming=previous;owner.markAllTranscriptParentsDirty()}
                 self?.field.isEnabled=true;self?.learn.isEnabled=self?.learningAllowed ?? false;self?.scope.isEnabled=self?.groupScopeAllowed ?? false;self?.reject.isEnabled=true;self?.changeName.isEnabled=true;self?.refreshValidity();self?.showQuickStatus("姓名未保存，请重试。");owner.refreshOpenSpeakerReview()
@@ -519,6 +525,15 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
             owner.goLatest()
         }
     }
+}
+
+// Only a real spelling the person does not already carry: not empty, not a "发言人 N" label, not the name itself.
+// Aliases and known misrecognitions live in the ontology; the connector checks those before queuing.
+func misrecognitionWorthReporting(heard:String,person:SharedPersonReference)->Bool {
+    let folded={(value:String)->String in value.precomposedStringWithCompatibilityMapping.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()}
+    let value=folded(heard)
+    return !value.isEmpty && heard.count<=64 && value != folded(person.name) &&
+        value.range(of:"^(发言人|说话人|speaker)\\s*[0-9]*$",options:.regularExpression) == nil
 }
 
 extension Delegate {

@@ -328,12 +328,28 @@ def report_misrecognition(item_id, heard, *, session, operation_id, quote, confi
     return deliver(config=config, fetch=fetch, post=post).get(ref, 'pending')
 
 
+def resolve_reference(reference, heard=None, *, config=None, fetch=None):
+    """The one person entry behind a 在场 reference (`person:<hash>`), re-read from the source.
+    None when the source is unreachable, nothing matches or more than one entry does: never a guess.
+    With `heard`, a spelling the entry already knows comes back as 'already_known'."""
+    if not isinstance(reference, str) or not reference.startswith('person:'):
+        return None
+    data = read(('subject',), config=config, fetch=fetch)
+    found = [item for item in (data['items'] if data else [])
+             if item.get('type') == 'person' and reference_id(item['id']) == reference]
+    if len(found) != 1:
+        return None
+    item = found[0]
+    known = [item['name'], *texts(item.get('aliases'), 240), *texts(item.get('misrecognitions'), 240, maximum=1024)]
+    return 'already_known' if heard is not None and normalize(heard) in map(normalize, known) else item
+
+
 def main():
     parser = argparse.ArgumentParser(description='Optional local ontology connector.')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--status', action='store_true', help='where people and terms come from now')
     group.add_argument('--report-misrecognition', metavar='JSON',
-                       help='{"item_id","heard","session","operation_id","quote"} from an owner correction')
+                       help='{"item_id" or "person","heard","session","operation_id","quote"} from an owner correction')
     group.add_argument('--deliver', action='store_true', help='retry queued corrections')
     args = parser.parse_args()
     if args.status:
@@ -347,7 +363,20 @@ def main():
         print(json.dumps(dict(schema=1, outcomes=deliver()), ensure_ascii=False))
         return 0
     value = json.loads(args.report_misrecognition)
-    outcome = report_misrecognition(value['item_id'], value['heard'], session=value['session'],
+    item_id = value.get('item_id')
+    if 'person' in value:  # the UI holds only the reference; find the entry it stands for
+        if not enabled():
+            print(json.dumps(dict(schema=1, outcome='disabled')))
+            return 0
+        item = resolve_reference(value['person'], value['heard'])
+        if item is None:
+            print(json.dumps(dict(schema=1, outcome='unresolved')))
+            return 1
+        if item == 'already_known':
+            print(json.dumps(dict(schema=1, outcome='already_known')))
+            return 0
+        item_id = item['id']
+    outcome = report_misrecognition(item_id, value['heard'], session=value['session'],
                                     operation_id=value['operation_id'], quote=value['quote'])
     print(json.dumps(dict(schema=1, outcome=outcome), ensure_ascii=False))
     return 0 if outcome in ('saved', 'duplicate', 'already_known', 'pending', 'disabled') else 1

@@ -101,6 +101,37 @@ final class SharedPersonIdentityService {
             completion(resolved)
         }
     }
+    // An owner's confirmation that 在场 wrote this person's name as `heard`, sent back to the
+    // ontology off the main thread. Saving the name never waits on it; failures only log.
+    func reportMisrecognition(person:SharedPersonReference,heard:String,session:String,operation:String) {
+        guard RuntimeConfiguration.ontologyConfigured,sharedPersonTextValid(heard,limit:64),
+              let data=try? JSONSerialization.data(withJSONObject:["person":person.id,"heard":heard,"session":session,"operation_id":operation,
+                                                                   "quote":"在场界面操作：把「"+heard+"」确认为「"+person.name+"」"]),
+              let argument=String(data:data,encoding:.utf8) else{return}
+        runOntology(["--report-misrecognition",argument],label:"report")
+    }
+    // Corrections queued while the ontology was away; an empty outbox sends nothing.
+    func deliverPendingCorrections() {
+        guard RuntimeConfiguration.ontologyConfigured else{return}
+        runOntology(["--deliver"],label:"deliver")
+    }
+    private func runOntology(_ arguments:[String],label:String) {
+        let script=URL(fileURLWithPath:root,isDirectory:true).appendingPathComponent("ontology_source.py"),python=pythonExecutable
+        DispatchQueue.global(qos:.utility).async {
+            let process=Process(),pipe=Pipe()
+            process.executableURL=URL(fileURLWithPath:python);process.arguments=["-B",script.path]+arguments
+            var environment=RuntimeConfiguration.childEnvironment();environment["PYTHONDONTWRITEBYTECODE"]="1"
+            for key in ["PYTHONPATH","PYTHONHOME","PYTHONSTARTUP"] {environment.removeValue(forKey:key)}
+            process.environment=environment;process.standardInput=FileHandle.nullDevice;process.standardOutput=pipe;process.standardError=FileHandle.nullDevice
+            guard (try? process.run()) != nil else{NSLog("zaichang-ontology: %@ not started",label);return}
+            let deadline=DispatchWorkItem{if process.isRunning {process.terminate()}}
+            DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+20,execute:deadline)
+            let data=pipe.fileHandleForReading.readDataToEndOfFile();process.waitUntilExit();deadline.cancel()
+            let object=(try? JSONSerialization.jsonObject(with:data.prefix(64*1024))) as? [String:Any]
+            let outcome=object?["outcome"] as? String ?? (object?["outcomes"] as? [String:String]).map{"\($0.count) sent"} ?? "none"
+            NSLog("zaichang-ontology: %@ status=%d outcome=%@",label,process.terminationStatus,outcome)
+        }
+    }
     func search(query:String,completion:@escaping(Result<[SharedPersonCandidate],Error>)->Void) {
         guard RuntimeConfiguration.peopleEnabled else{completion(.success([]));return}
         cancel()

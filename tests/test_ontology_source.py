@@ -238,6 +238,44 @@ class OntologySourceTests(unittest.TestCase):
                                                                quote='示例'), 'not_found')
         self.assertEqual(ontology_source.pending(), [])
 
+    def cli(self, *argv):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with patch('sys.argv', ['ontology_source.py', *argv]), contextlib.redirect_stdout(out):
+            code = ontology_source.main()
+        return code, json.loads(out.getvalue())
+
+    def test_report_by_person_reference_resolves_the_entry_or_refuses(self):
+        self.write(ontology=self.service.url)
+        ref = ontology_source.reference_id('林小禾 (2)')  # same display name as another entry
+        value = dict(person=ref, heard='林晓禾', session='meeting-1', operation_id='op-9',
+                     quote='在场界面操作：把「林晓禾」确认为「林小禾」')
+        self.assertEqual(self.cli('--report-misrecognition', json.dumps(value)), (0, dict(schema=1, outcome='saved')))
+        body = self.service.posts[-1]
+        self.assertEqual(body['id'], '林小禾 (2)')
+        self.assertEqual(body['request_id'], 'zaichang:meeting-1#op-9')
+        self.assertEqual(body['evidence'], [{'ref': 'zaichang:meeting-1#op-9', 'quote': value['quote']}])
+        # A spelling the person already has (name, alias, misrecognition) is not queued at all.
+        for heard in ('小禾', '林小河'):
+            known = dict(value, person=ontology_source.reference_id('林小禾'), heard=heard, operation_id='op-' + heard)
+            self.assertEqual(self.cli('--report-misrecognition', json.dumps(known)), (0, dict(schema=1, outcome='already_known')))
+        # Unknown, non-person and ambiguous references, or an unreachable source: refused, nothing queued.
+        posts = len(self.service.posts)
+        for person in ('person:00000000000000000000', ontology_source.reference_id('青梧公司'), '林小禾'):
+            self.assertEqual(self.cli('--report-misrecognition', json.dumps(dict(value, person=person)))[0], 1)
+        twin = dict(entries(self.root)[1])
+        with patch.object(ontology_source, 'http_get', return_value=dict(items=[twin, dict(twin)], redirects={})):
+            self.assertIsNone(ontology_source.resolve_reference(ontology_source.reference_id('林小禾')))
+        self.write(ontology=f'http://127.0.0.1:{unused_port()}/api/ontology')
+        self.assertEqual(self.cli('--report-misrecognition', json.dumps(dict(value, operation_id='op-10')))[0], 1)
+        self.assertEqual(ontology_source.pending(), [])
+        self.assertEqual(len(self.service.posts), posts)
+        # Delivery at launch with nothing queued, or the service away, sends nothing and fails quietly.
+        self.assertEqual(self.cli('--deliver'), (0, dict(schema=1, outcomes={})))
+        self.write()
+        self.assertEqual(self.cli('--report-misrecognition', json.dumps(value)), (0, dict(schema=1, outcome='disabled')))
+
     def test_no_speaker_or_voice_binding_in_connector(self):
         source = Path(ontology_source.__file__).read_text(encoding='utf-8')
         self.assertIsNone(re.search(r'voiceprint|speaker_key|SessionSpeakerKey', source))
