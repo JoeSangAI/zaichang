@@ -468,6 +468,7 @@ extension Delegate {
         }
         guard !offlineQA,RuntimeConfiguration.peopleEnabled else{return}
         let people=SharedPersonIdentityService(root:root)
+        people.deliverPendingCorrections()  // corrections queued while the ontology was away
         voiceprintService?.alignNames(resolve:{names,done in people.resolveNames(names,completion:done)}) { [weak self] changed in
             if changed {self?.voiceprintSuggestionArchive=nil;self?.refreshOpenSpeakerReview()}
         }
