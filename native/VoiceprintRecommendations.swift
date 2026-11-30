@@ -42,21 +42,6 @@ struct VoiceprintArchive:Codable {
     func humanOnlyScores(_ vector:[Double],excludingSession:String?=nil)->[(String,Double)] {
         scores(vector,excludingSession:excludingSession,includingAutomatic:false)
     }
-    fileprivate func matchingHumanSamples(_ person:VoiceprintPerson,excludingSession:String?)->[VoiceprintSample] {
-        guard let ledger=learning else{return person.samples.filter{$0.session != excludingSession}}
-        let original=(ledger.baseline.first{$0.id==person.id}?.samples ?? []).filter{$0.session != excludingSession}
-        let manual=ledger.contributions.filter {
-            $0.personID==person.id && $0.automatic==nil &&
-            !ledger.revokedConfirmationIDs.contains($0.confirmationID)
-        }.flatMap(\.samples).filter{$0.session != excludingSession}
-        // The twelve-sample display/storage projection can evict an older
-        // recording condition. Match against the ledger's eligible human
-        // evidence instead. Exclude this meeting before eligibility checks,
-        // so a newly confirmed voice cannot help recognize itself.
-        return original+uniqueVoiceSamples(learnedVoiceSamples(manual)).filter {sample in
-            !original.contains(where:{voiceSampleOverlap($0,sample)})
-        }
-    }
     func scores(_ vector:[Double],excludingSession:String?,includingAutomatic:Bool)->[(String,Double)] {
         VoiceprintReferenceTable(archive:self,excludingSession:excludingSession,includingAutomatic:includingAutomatic).scores(vector)
     }
@@ -69,16 +54,9 @@ struct VoiceprintArchive:Codable {
 struct VoiceprintReferenceTable {
     private let rows:[(id:String,vectors:[[Double]])]
     init(archive:VoiceprintArchive,excludingSession:String?,includingAutomatic:Bool) {
-        // Disabled voices remain negative comparisons, so opting one out
-        // cannot make a similar enabled person win by default.
-        rows=archive.people.map {p in
-            // The validated ledger bounds human evidence. Automatic evidence
-            // retains its separate cap and can never evict human references.
-            let automatic=includingAutomatic ? Array(activeAutomaticVoiceSamples(archive:archive,personID:p.id).prefix(voiceprintMaximumAutomaticSamplesPerPerson)) : []
-            let references=uniqueVoiceSamples(archive.matchingHumanSamples(p,excludingSession:excludingSession) + automatic)
-            return (p.id,references.filter{$0.session != excludingSession}.map(\.vector))
-        }
+        self=VoiceprintReferenceProjection(archive:archive,includingAutomatic:includingAutomatic).table(excludingSession:excludingSession)
     }
+    fileprivate init(rows:[(id:String,vectors:[[Double]])]) {self.rows=rows}
     func scores(_ vector:[Double])->[(String,Double)] {
         rows.compactMap {row in
             let scores=row.vectors.map{voiceprintDot(vector,$0)}.sorted(by:>)
@@ -86,6 +64,94 @@ struct VoiceprintReferenceTable {
             // Two examples must agree; one exceptionally similar sample cannot win alone.
             return (row.id,(scores[0]+scores[1])/2)
         }.sorted{$0.1>$1.1}
+    }
+}
+// One archive state's reference tables for any excluded meeting. Excluding a
+// meeting changes only the people who have samples in it, so everyone else
+// shares one row, and each pair of a person's confirmations is compared once
+// however many meetings are excluded. Every table equals one built alone.
+// Not thread-safe: one owner at a time.
+final class VoiceprintReferenceProjection {
+    private final class Person {
+        let original:[VoiceprintSample],manual:[VoiceprintSample],automatic:[VoiceprintSample]
+        let sessions:Set<String>
+        // 0 unknown, 1 similar, 2 not similar; symmetric over `manual`.
+        var similar:[UInt8]
+        var shared:[[Double]]?
+        init(original:[VoiceprintSample],manual:[VoiceprintSample],automatic:[VoiceprintSample]) {
+            self.original=original;self.manual=manual;self.automatic=automatic
+            sessions=Set(original.map(\.session)).union(manual.map(\.session)).union(automatic.map(\.session))
+            similar=[UInt8](repeating:0,count:manual.count*manual.count)
+        }
+    }
+    private let archive:VoiceprintArchive
+    private let includingAutomatic:Bool
+    private var people:[Person?]
+    // Pairs of confirmations actually compared; a pair is compared once per projection.
+    private(set) var comparisons=0
+    init(archive:VoiceprintArchive,includingAutomatic:Bool) {
+        self.archive=archive;self.includingAutomatic=includingAutomatic
+        people=[Person?](repeating:nil,count:archive.people.count)
+    }
+    func table(excludingSession:String?)->VoiceprintReferenceTable {
+        // Disabled voices remain negative comparisons, so opting one out
+        // cannot make a similar enabled person win by default.
+        VoiceprintReferenceTable(rows:archive.people.indices.map{(archive.people[$0].id,vectors($0,excludingSession:excludingSession))})
+    }
+    private func person(_ index:Int)->Person {
+        if let known=people[index] {return known}
+        let p=archive.people[index]
+        let next:Person
+        if let ledger=archive.learning {
+            // The validated ledger bounds human evidence. Automatic evidence
+            // retains its separate cap and can never evict human references.
+            let automatic=includingAutomatic ? Array(activeAutomaticVoiceSamples(archive:archive,personID:p.id).prefix(voiceprintMaximumAutomaticSamplesPerPerson)) : []
+            let manual=ledger.contributions.filter {
+                $0.personID==p.id && $0.automatic==nil &&
+                !ledger.revokedConfirmationIDs.contains($0.confirmationID)
+            }.flatMap(\.samples)
+            next=Person(original:ledger.baseline.first{$0.id==p.id}?.samples ?? [],manual:manual,automatic:automatic)
+        } else {
+            next=Person(original:p.samples,manual:[],automatic:[])
+        }
+        people[index]=next
+        return next
+    }
+    private func vectors(_ index:Int,excludingSession:String?)->[[Double]] {
+        let person=person(index)
+        guard let session=excludingSession,person.sessions.contains(session) else {
+            if let shared=person.shared {return shared}
+            let shared=references(person,excludingSession:nil)
+            person.shared=shared
+            return shared
+        }
+        return references(person,excludingSession:session)
+    }
+    private func references(_ person:Person,excludingSession:String?)->[[Double]] {
+        let original=person.original.filter{$0.session != excludingSession}
+        // The twelve-sample display/storage projection can evict an older
+        // recording condition. Match against the ledger's eligible human
+        // evidence instead. Exclude this meeting before eligibility checks,
+        // so a newly confirmed voice cannot help recognize itself.
+        var unique:[Int]=[]
+        for index in person.manual.indices where person.manual[index].session != excludingSession {
+            let sample=person.manual[index]
+            if !unique.contains(where:{voiceSampleOverlap(person.manual[$0],sample)}) {unique.append(index)}
+        }
+        let width=person.manual.count
+        let learned=learnedVoiceIndices(count:unique.count) {a,b in
+            let i=unique[a],j=unique[b]
+            let known=person.similar[i*width+j]
+            if known != 0 {return known==1}
+            let value:UInt8=voiceSimilarity(person.manual[i],person.manual[j])>=0.60 ? 1:2
+            comparisons+=1
+            person.similar[i*width+j]=value;person.similar[j*width+i]=value
+            return value==1
+        }.map{person.manual[unique[$0]]}
+        let human=original+learned.filter {sample in
+            !original.contains(where:{voiceSampleOverlap($0,sample)})
+        }
+        return uniqueVoiceSamples(human+person.automatic).filter{$0.session != excludingSession}.map(\.vector)
     }
 }
 // The same left-to-right sum as zip/reduce, without per-element iterators.
@@ -660,7 +726,8 @@ func voiceSampleOverlap(_ a:VoiceprintSample,_ b:VoiceprintSample)->Bool {
     a.session==b.session && a.start<b.end && a.end>b.start
 }
 func voiceSimilarity(_ a:VoiceprintSample,_ b:VoiceprintSample)->Double {
-    zip(a.vector,b.vector).reduce(0.0){$0+$1.0*$1.1}
+    // Bit-identical to zip/reduce: the same products added in the same order.
+    voiceprintDot(a.vector,b.vector)
 }
 private func validSharedVoicePerson(_ value:SharedPersonReference?)->Bool {
     guard let value else{return true}
@@ -707,15 +774,21 @@ func uniqueVoiceSamples(_ values:[VoiceprintSample])->[VoiceprintSample] {
     return result
 }
 private func learnedVoiceSamples(_ values:[VoiceprintSample])->[VoiceprintSample] {
-    // Each acoustic condition needs three mutually consistent independent
-    // confirmations. A single edit is retained as pending evidence, not trained.
-    var groups:[[VoiceprintSample]]=[]
-    for sample in uniqueVoiceSamples(values) {
-        if let index=groups.firstIndex(where:{$0.allSatisfy{voiceSimilarity($0,sample)>=0.60}}) {groups[index].append(sample)}
-        else {groups.append([sample])}
+    let unique=uniqueVoiceSamples(values)
+    return learnedVoiceIndices(count:unique.count){voiceSimilarity(unique[$0],unique[$1])>=0.60}.map{unique[$0]}
+}
+// Each acoustic condition needs three mutually consistent independent
+// confirmations. A single edit is retained as pending evidence, not trained.
+// Takes samples in order, none overlapping another; `similar` is symmetric.
+// Returns the positions that belong to a group of three or more, in order.
+func learnedVoiceIndices(count:Int,similar:(Int,Int)->Bool)->[Int] {
+    var groups:[[Int]]=[]
+    var group=[Int](repeating:0,count:count)
+    for index in 0..<count {
+        if let found=groups.firstIndex(where:{$0.allSatisfy{similar($0,index)}}) {groups[found].append(index);group[index]=found}
+        else {group[index]=groups.count;groups.append([index])}
     }
-    let eligible=groups.filter{$0.count>=3}.flatMap{$0}
-    return uniqueVoiceSamples(values).filter{eligible.contains($0)}
+    return (0..<count).filter{groups[group[$0]].count>=3}
 }
 // Preserve the first three references and reserve a complete three-sample
 // cohort for each recent recording condition before spending spare slots on

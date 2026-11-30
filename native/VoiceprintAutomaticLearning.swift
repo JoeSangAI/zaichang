@@ -107,10 +107,10 @@ private func activeAutomaticAnchorIDs(_ ledger:VoiceprintLearningLedger,personID
 func activeAutomaticVoiceSamples(archive:VoiceprintArchive,personID:String)->[VoiceprintSample] {
     guard let ledger=archive.learning else{return []}
     let allManual=ledger.contributions.filter{$0.automatic==nil && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}.flatMap(\.samples)
+    let anchors=activeAutomaticAnchorIDs(ledger,personID:personID)
     let active=ledger.contributions.reversed().filter { contribution in
         guard contribution.personID==personID,!ledger.revokedConfirmationIDs.contains(contribution.confirmationID),
               let evidence=contribution.automatic else{return false}
-        let anchors=activeAutomaticAnchorIDs(ledger,personID:personID)
         guard evidence.anchorConfirmationIDs.allSatisfy(anchors.contains),
               (evidence.anchorConfirmationIDs.isEmpty && ledger.baseline.contains(where:{$0.id==personID}) || !evidence.anchorConfirmationIDs.isEmpty) else{return false}
         // A later manual correction on the same source interval supersedes
@@ -128,115 +128,175 @@ func activeAutomaticVoiceSamples(archive:VoiceprintArchive,personID:String)->[Vo
     return selected
 }
 
-private func automaticHumanLabels(_ ledger:VoiceprintLearningLedger)->[(sample:VoiceprintSample,personID:String)] {
+private struct AutomaticHumanLabel:Equatable {let sample:VoiceprintSample;let personID:String}
+private func automaticHumanLabels(_ ledger:VoiceprintLearningLedger)->[AutomaticHumanLabel] {
     let manual=ledger.contributions.filter{$0.automatic==nil && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}
-    var rows:[(VoiceprintSample,String)]=[]
+    // Overlap needs the same meeting, so each sample is checked against its own meeting's rows only.
+    var rows:[AutomaticHumanLabel]=[],bySession:[String:[Int]]=[:]
     for person in ledger.baseline {for sample in person.samples {
-        if rows.contains(where:{voiceSampleOverlap($0.0,sample)}) {continue}
-        rows.append((sample,person.id))
+        if (bySession[sample.session] ?? []).contains(where:{voiceSampleOverlap(rows[$0].sample,sample)}) {continue}
+        bySession[sample.session,default:[]].append(rows.count)
+        rows.append(AutomaticHumanLabel(sample:sample,personID:person.id))
     }}
     for contribution in manual {for sample in contribution.samples {
-        if rows.contains(where:{voiceSampleOverlap($0.0,sample) && $0.1==contribution.personID}) {continue}
-        rows.append((sample,contribution.personID))
+        if (bySession[sample.session] ?? []).contains(where:{voiceSampleOverlap(rows[$0].sample,sample) && rows[$0].personID==contribution.personID}) {continue}
+        bySession[sample.session,default:[]].append(rows.count)
+        rows.append(AutomaticHumanLabel(sample:sample,personID:contribution.personID))
     }}
     return rows
 }
 
-private func automaticReplay(_ archive:VoiceprintArchive,isCurrent:()->Bool)->VoiceprintAutomaticReplay? {
-    guard let ledger=archive.learning else{return VoiceprintAutomaticReplay(correct:0,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)}
-    let labels=automaticHumanLabels(ledger)
-    var tables:[String:VoiceprintReferenceTable]=[:]
-    var correct=0,wrong=0,unknown=0,ambiguous=0
-    for row in labels {
-        guard isCurrent() else{return nil}
-        let colliding=labels.filter{voiceSampleOverlap($0.sample,row.sample)}
-        let identities=Set(colliding.map(\.personID))
-        guard identities.count==1 else{ambiguous+=1;continue}
-        let table=tables[row.sample.session] ?? VoiceprintReferenceTable(archive:archive,excludingSession:row.sample.session,includingAutomatic:true)
-        tables[row.sample.session]=table
-        let scores=table.scores(row.sample.vector)
-        guard let best=scores.first,best.1>=0.60,
-              best.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{unknown+=1;continue}
-        if best.0==row.personID {correct+=1}else{wrong+=1}
+// What one archive state says about each human label: nil where overlapping
+// labels disagree about the person, otherwise the name it would give (or none).
+private enum AutomaticLabelOutcome:Equatable {case unknown,named(String)}
+private struct AutomaticReplayState {
+    let key:String
+    let labels:[AutomaticHumanLabel]
+    let outcomes:[AutomaticLabelOutcome?]
+}
+private func automaticOutcome(_ scores:[(String,Double)])->AutomaticLabelOutcome {
+    guard let best=scores.first,best.1>=0.60,
+          best.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{return .unknown}
+    return .named(best.0)
+}
+// One learning pass replays every human label against each archive state it
+// visits: before and after each candidate, and again to compare the two. The
+// states are kept, so each is replayed once and a candidate starts from the
+// state the previous one left. Use one cache for one pass over archives that
+// follow from each other; it is not thread-safe.
+final class VoiceprintAutomaticReplayCache {
+    private var states:[AutomaticReplayState]=[]
+    // Work done so far: archive states replayed and confirmation pairs compared for them.
+    private(set) var replays=0
+    private(set) var comparisons=0
+    init() {}
+    fileprivate func state(_ archive:VoiceprintArchive,ledger:VoiceprintLearningLedger,isCurrent:()->Bool)->AutomaticReplayState? {
+        let key=voiceprintArchiveFingerprint(archive)+"|"+ledger.revokedConfirmationIDs.joined(separator:",")+"|"+ledger.contributions.map{"\($0.samples.count)\($0.automatic==nil ? "h":"a")"}.joined(separator:",")
+        if let index=states.firstIndex(where:{$0.key==key}) {
+            // Keep the state in use: a rejected candidate leaves it as the next start.
+            let known=states.remove(at:index);states.append(known)
+            return known
+        }
+        let labels=automaticHumanLabels(ledger)
+        var bySession:[String:[Int]]=[:]
+        for index in labels.indices {bySession[labels[index].sample.session,default:[]].append(index)}
+        let projection=VoiceprintReferenceProjection(archive:archive,includingAutomatic:true)
+        var tables:[String:VoiceprintReferenceTable]=[:]
+        var outcomes:[AutomaticLabelOutcome?]=[]
+        outcomes.reserveCapacity(labels.count)
+        for row in labels {
+            guard isCurrent() else{return nil}
+            let session=row.sample.session
+            var identities=Set<String>()
+            for index in bySession[session] ?? [] where voiceSampleOverlap(labels[index].sample,row.sample) {identities.insert(labels[index].personID)}
+            guard identities.count==1 else{outcomes.append(nil);continue}
+            let table=tables[session] ?? projection.table(excludingSession:session)
+            tables[session]=table
+            outcomes.append(automaticOutcome(table.scores(row.sample.vector)))
+        }
+        replays+=1;comparisons+=projection.comparisons
+        let next=AutomaticReplayState(key:key,labels:labels,outcomes:outcomes)
+        // A candidate needs its starting state and the one it proposes.
+        states=Array((states+[next]).suffix(2))
+        return next
     }
-    _ = ambiguous
+}
+
+private func automaticReplay(_ archive:VoiceprintArchive,cache:VoiceprintAutomaticReplayCache,isCurrent:()->Bool)->VoiceprintAutomaticReplay? {
+    guard let ledger=archive.learning else{return VoiceprintAutomaticReplay(correct:0,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)}
+    guard let state=cache.state(archive,ledger:ledger,isCurrent:isCurrent) else{return nil}
+    var correct=0,wrong=0,unknown=0
+    for (row,outcome) in zip(state.labels,state.outcomes) {
+        guard let outcome else{continue}
+        if outcome == .unknown {unknown+=1}
+        else if outcome == .named(row.personID) {correct+=1}
+        else {wrong+=1}
+    }
     return VoiceprintAutomaticReplay(correct:correct,wrong:wrong,unknown:unknown,lostPreviouslyCorrect:0,newlyWrong:0)
 }
 
-private func automaticReplayComparison(_ before:VoiceprintAutomaticReplay,_ after:VoiceprintAutomaticReplay,beforeArchive:VoiceprintArchive,afterArchive:VoiceprintArchive,isCurrent:()->Bool)->VoiceprintAutomaticReplay? {
+private func automaticReplayComparison(_ before:VoiceprintAutomaticReplay,_ after:VoiceprintAutomaticReplay,beforeArchive:VoiceprintArchive,afterArchive:VoiceprintArchive,cache:VoiceprintAutomaticReplayCache,isCurrent:()->Bool)->VoiceprintAutomaticReplay? {
     guard let ledger=beforeArchive.learning else{return VoiceprintAutomaticReplay(correct:0,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)}
-    let labels=automaticHumanLabels(ledger)
-    var oldTables:[String:VoiceprintReferenceTable]=[:],freshTables:[String:VoiceprintReferenceTable]=[:]
-    var lost=0,newWrong=0
-    for row in labels {
+    guard let old=cache.state(beforeArchive,ledger:ledger,isCurrent:isCurrent) else{return nil}
+    var fresh:[AutomaticLabelOutcome?]
+    if let afterLedger=afterArchive.learning,let state=cache.state(afterArchive,ledger:afterLedger,isCurrent:isCurrent),state.labels==old.labels {
+        // An automatic contribution adds no human label, so both states
+        // answered the same rows.
+        fresh=state.outcomes
+    } else {
         guard isCurrent() else{return nil}
-        let colliding=labels.filter{voiceSampleOverlap($0.sample,row.sample)}
-        guard Set(colliding.map(\.personID)).count==1 else{continue}
-        let session=row.sample.session
-        let oldTable=oldTables[session] ?? VoiceprintReferenceTable(archive:beforeArchive,excludingSession:session,includingAutomatic:true)
-        let freshTable=freshTables[session] ?? VoiceprintReferenceTable(archive:afterArchive,excludingSession:session,includingAutomatic:true)
-        oldTables[session]=oldTable;freshTables[session]=freshTable
-        let old=oldTable.scores(row.sample.vector),fresh=freshTable.scores(row.sample.vector)
-        func classification(_ scores:[(String,Double)])->String? {
-            guard let top=scores.first,top.1>=0.60,top.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{return nil}
-            return top.0
+        let projection=VoiceprintReferenceProjection(archive:afterArchive,includingAutomatic:true)
+        var tables:[String:VoiceprintReferenceTable]=[:]
+        fresh=[]
+        for (row,outcome) in zip(old.labels,old.outcomes) {
+            guard isCurrent() else{return nil}
+            guard outcome != nil else{fresh.append(nil);continue}
+            let session=row.sample.session
+            let table=tables[session] ?? projection.table(excludingSession:session)
+            tables[session]=table
+            fresh.append(automaticOutcome(table.scores(row.sample.vector)))
         }
-        let oldResult=classification(old),newResult=classification(fresh)
-        if oldResult==row.personID && newResult != row.personID {lost+=1}
-        if oldResult == nil && newResult != nil && newResult != row.personID {newWrong+=1}
+    }
+    var lost=0,newWrong=0
+    for index in old.labels.indices {
+        guard let oldResult=old.outcomes[index],let newResult=fresh[index] else{continue}
+        let expected=AutomaticLabelOutcome.named(old.labels[index].personID)
+        if oldResult==expected && newResult != expected {lost+=1}
+        if oldResult == .unknown && newResult != .unknown && newResult != expected {newWrong+=1}
     }
     return VoiceprintAutomaticReplay(correct:after.correct,wrong:after.wrong,unknown:after.unknown,lostPreviouslyCorrect:lost,newlyWrong:newWrong)
 }
 
-private func rejectedAutomatic(_ archive:VoiceprintArchive,reason:String,before:VoiceprintAutomaticReplay?=nil,isCurrent:()->Bool)->VoiceprintAutomaticLearningResult {
-    let metrics=before ?? automaticReplay(archive,isCurrent:isCurrent) ?? VoiceprintAutomaticReplay(correct:0,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)
+private func rejectedAutomatic(_ archive:VoiceprintArchive,reason:String,before:VoiceprintAutomaticReplay?=nil,cache:VoiceprintAutomaticReplayCache,isCurrent:()->Bool)->VoiceprintAutomaticLearningResult {
+    let metrics=before ?? automaticReplay(archive,cache:cache,isCurrent:isCurrent) ?? VoiceprintAutomaticReplay(correct:0,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)
     return VoiceprintAutomaticLearningResult(archive:archive,accepted:false,reason:reason,before:metrics,after:metrics)
 }
 
-func proposeAutomaticVoiceprintContribution(_ old:VoiceprintArchive,candidate:VoiceprintAutomaticCandidate,domain:String,now:Date=Date(),isCurrent:()->Bool={true})throws->VoiceprintAutomaticLearningResult {
+func proposeAutomaticVoiceprintContribution(_ old:VoiceprintArchive,candidate:VoiceprintAutomaticCandidate,domain:String,now:Date=Date(),replayCache:VoiceprintAutomaticReplayCache?=nil,isCurrent:()->Bool={true})throws->VoiceprintAutomaticLearningResult {
+    let cache=replayCache ?? VoiceprintAutomaticReplayCache()
     _ = try old.validated(domain:domain)
-    guard let before=automaticReplay(old,isCurrent:isCurrent) else{return rejectedAutomatic(old,reason:"cancelled",isCurrent:isCurrent)}
-    guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,isCurrent:isCurrent)}
-    guard old.schema==2,let ledger=old.learning else{return rejectedAutomatic(old,reason:"schema",before:before,isCurrent:isCurrent)}
-    guard candidate.sourceArchiveRevision==old.revision else{return rejectedAutomatic(old,reason:"stale_archive",before:before,isCurrent:isCurrent)}
+    guard let before=automaticReplay(old,cache:cache,isCurrent:isCurrent) else{return rejectedAutomatic(old,reason:"cancelled",cache:cache,isCurrent:isCurrent)}
+    guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,cache:cache,isCurrent:isCurrent)}
+    guard old.schema==2,let ledger=old.learning else{return rejectedAutomatic(old,reason:"schema",before:before,cache:cache,isCurrent:isCurrent)}
+    guard candidate.sourceArchiveRevision==old.revision else{return rejectedAutomatic(old,reason:"stale_archive",before:before,cache:cache,isCurrent:isCurrent)}
     guard automaticKeyIsValid(candidate.key),(3...8).contains(candidate.support.count),
           candidate.support.allSatisfy({$0.sample.session==candidate.key.session && $0.sample.source==candidate.key.source && $0.sample.epoch==candidate.key.epoch}),
           Set(candidate.support.map(\.evidence.id)).count==candidate.support.count,
-          candidate.support.allSatisfy({!$0.evidence.id.isEmpty && $0.evidence.id.count<=256 && $0.evidence.revision>=0}) else{return rejectedAutomatic(old,reason:"invalid_support",before:before,isCurrent:isCurrent)}
-    guard let target=old.people.first(where:{$0.id==candidate.personID}),target.enabled else{return rejectedAutomatic(old,reason:"unknown_or_disabled_person",before:before,isCurrent:isCurrent)}
+          candidate.support.allSatisfy({!$0.evidence.id.isEmpty && $0.evidence.id.count<=256 && $0.evidence.revision>=0}) else{return rejectedAutomatic(old,reason:"invalid_support",before:before,cache:cache,isCurrent:isCurrent)}
+    guard let target=old.people.first(where:{$0.id==candidate.personID}),target.enabled else{return rejectedAutomatic(old,reason:"unknown_or_disabled_person",before:before,cache:cache,isCurrent:isCurrent)}
     let activeHuman=ledger.contributions.filter{$0.automatic==nil && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}
     let targetAnchors=Set(activeHuman.filter{$0.personID==candidate.personID}.map(\.confirmationID))
     guard Set(candidate.anchorConfirmationIDs).count==candidate.anchorConfirmationIDs.count,
-          (candidate.anchorConfirmationIDs.isEmpty ? ledger.baseline.contains(where:{$0.id==candidate.personID}) : candidate.anchorConfirmationIDs.allSatisfy(targetAnchors.contains)) else{return rejectedAutomatic(old,reason:"invalid_anchor",before:before,isCurrent:isCurrent)}
+          (candidate.anchorConfirmationIDs.isEmpty ? ledger.baseline.contains(where:{$0.id==candidate.personID}) : candidate.anchorConfirmationIDs.allSatisfy(targetAnchors.contains)) else{return rejectedAutomatic(old,reason:"invalid_anchor",before:before,cache:cache,isCurrent:isCurrent)}
     if targetAnchors.isEmpty {
-        guard candidate.anchorConfirmationIDs.isEmpty,ledger.baseline.contains(where:{$0.id==candidate.personID}) else{return rejectedAutomatic(old,reason:"missing_human_anchor",before:before,isCurrent:isCurrent)}
-    } else if candidate.anchorConfirmationIDs.isEmpty {return rejectedAutomatic(old,reason:"missing_human_anchor",before:before,isCurrent:isCurrent)}
+        guard candidate.anchorConfirmationIDs.isEmpty,ledger.baseline.contains(where:{$0.id==candidate.personID}) else{return rejectedAutomatic(old,reason:"missing_human_anchor",before:before,cache:cache,isCurrent:isCurrent)}
+    } else if candidate.anchorConfirmationIDs.isEmpty {return rejectedAutomatic(old,reason:"missing_human_anchor",before:before,cache:cache,isCurrent:isCurrent)}
     let samples=candidate.support.sorted{$0.evidence.id<$1.evidence.id}.map(\.sample)
     for i in samples.indices {for j in samples.indices where j>i {
-        guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,isCurrent:isCurrent)}
-        guard !voiceSampleOverlap(samples[i],samples[j]),voiceSimilarity(samples[i],samples[j])>=0.60 else{return rejectedAutomatic(old,reason:"incoherent_support",before:before,isCurrent:isCurrent)}
+        guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,cache:cache,isCurrent:isCurrent)}
+        guard !voiceSampleOverlap(samples[i],samples[j]),voiceSimilarity(samples[i],samples[j])>=0.60 else{return rejectedAutomatic(old,reason:"incoherent_support",before:before,cache:cache,isCurrent:isCurrent)}
     }}
     let allManual=ledger.baseline.flatMap(\.samples)+activeHuman.flatMap(\.samples)
-    guard !samples.contains(where:{candidateSample in allManual.contains(where:{voiceSampleOverlap($0,candidateSample)})}) else{return rejectedAutomatic(old,reason:"manual_overlap",before:before,isCurrent:isCurrent)}
+    guard !samples.contains(where:{candidateSample in allManual.contains(where:{voiceSampleOverlap($0,candidateSample)})}) else{return rejectedAutomatic(old,reason:"manual_overlap",before:before,cache:cache,isCurrent:isCurrent)}
     let humanOnly=VoiceprintReferenceTable(archive:VoiceprintArchive(schema:1,partition:old.partition,inputKind:old.inputKind,revision:old.revision,people:old.people,learning:nil),excludingSession:candidate.key.session,includingAutomatic:false)
     for sample in samples {
-        guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,isCurrent:isCurrent)}
+        guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,cache:cache,isCurrent:isCurrent)}
         let scores=humanOnly.scores(sample.vector)
         guard let top=scores.first,top.0==candidate.personID,top.1>=0.60,
-              top.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{return rejectedAutomatic(old,reason:"human_match_gate",before:before,isCurrent:isCurrent)}
+              top.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{return rejectedAutomatic(old,reason:"human_match_gate",before:before,cache:cache,isCurrent:isCurrent)}
     }
     let id=automaticContributionID(personID:candidate.personID,key:candidate.key,support:candidate.support.map(\.evidence))
-    if ledger.revokedConfirmationIDs.contains(id) {return rejectedAutomatic(old,reason:"revoked",before:before,isCurrent:isCurrent)}
+    if ledger.revokedConfirmationIDs.contains(id) {return rejectedAutomatic(old,reason:"revoked",before:before,cache:cache,isCurrent:isCurrent)}
     if ledger.contributions.contains(where:{contribution in
         contribution.automatic?.key==candidate.key && ledger.revokedConfirmationIDs.contains(contribution.confirmationID)
-    }) {return rejectedAutomatic(old,reason:"revoked_source",before:before,isCurrent:isCurrent)}
+    }) {return rejectedAutomatic(old,reason:"revoked_source",before:before,cache:cache,isCurrent:isCurrent)}
     if let sameSource=ledger.contributions.first(where:{$0.automatic?.key==candidate.key}) {
         if sameSource.confirmationID==id && sameSource.personID==candidate.personID && sameSource.samples==samples && sameSource.automatic?.anchorConfirmationIDs==candidate.anchorConfirmationIDs.sorted() {
             return VoiceprintAutomaticLearningResult(archive:old,accepted:false,reason:"duplicate",before:before,after:before)
         }
-        return rejectedAutomatic(old,reason:"source_already_learned",before:before,isCurrent:isCurrent)
+        return rejectedAutomatic(old,reason:"source_already_learned",before:before,cache:cache,isCurrent:isCurrent)
     }
-    guard !ledger.contributions.contains(where:{$0.confirmationID==id}) else{return rejectedAutomatic(old,reason:"id_collision",before:before,isCurrent:isCurrent)}
+    guard !ledger.contributions.contains(where:{$0.confirmationID==id}) else{return rejectedAutomatic(old,reason:"id_collision",before:before,cache:cache,isCurrent:isCurrent)}
     let refs=candidate.support.sorted{$0.evidence.id<$1.evidence.id}.map(\.evidence)
     let anchors=candidate.anchorConfirmationIDs.sorted()
     // Replay against the exact in-memory ledger projection that would be
@@ -249,11 +309,11 @@ func proposeAutomaticVoiceprintContribution(_ old:VoiceprintArchive,candidate:Vo
     var probeLedger=ledger
     probeLedger.contributions.append(provisional)
     guard probeLedger.contributions.count<=voiceprintMaximumContributions,
-          probeLedger.contributions.reduce(0,{$0+$1.samples.count})<=voiceprintMaximumContributionSamples else{return rejectedAutomatic(old,reason:"capacity",before:before,isCurrent:isCurrent)}
+          probeLedger.contributions.reduce(0,{$0+$1.samples.count})<=voiceprintMaximumContributionSamples else{return rejectedAutomatic(old,reason:"capacity",before:before,cache:cache,isCurrent:isCurrent)}
     let probe=VoiceprintArchive(schema:2,partition:old.partition,inputKind:old.inputKind,revision:old.revision+1,people:old.people,learning:probeLedger)
-    guard let afterCounts=automaticReplay(probe,isCurrent:isCurrent) else{return rejectedAutomatic(old,reason:"cancelled",before:before,isCurrent:isCurrent)}
-    guard let after=automaticReplayComparison(before,afterCounts,beforeArchive:old,afterArchive:probe,isCurrent:isCurrent) else{return rejectedAutomatic(old,reason:"cancelled",before:before,isCurrent:isCurrent)}
-    guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,isCurrent:isCurrent)}
+    guard let afterCounts=automaticReplay(probe,cache:cache,isCurrent:isCurrent) else{return rejectedAutomatic(old,reason:"cancelled",before:before,cache:cache,isCurrent:isCurrent)}
+    guard let after=automaticReplayComparison(before,afterCounts,beforeArchive:old,afterArchive:probe,cache:cache,isCurrent:isCurrent) else{return rejectedAutomatic(old,reason:"cancelled",before:before,cache:cache,isCurrent:isCurrent)}
+    guard isCurrent() else{return rejectedAutomatic(old,reason:"cancelled",before:before,cache:cache,isCurrent:isCurrent)}
     guard after.correct>before.correct,after.lostPreviouslyCorrect==0,
           after.wrong<=before.wrong,after.newlyWrong==0 else{
         return VoiceprintAutomaticLearningResult(archive:old,accepted:false,reason:"replay_gate",before:before,after:after)
@@ -266,7 +326,7 @@ func proposeAutomaticVoiceprintContribution(_ old:VoiceprintArchive,candidate:Vo
     var nextLedger=ledger
     nextLedger.contributions.append(contribution)
     guard nextLedger.contributions.count<=voiceprintMaximumContributions,
-          nextLedger.contributions.reduce(0,{$0+$1.samples.count})<=voiceprintMaximumContributionSamples else{return rejectedAutomatic(old,reason:"capacity",before:before,isCurrent:isCurrent)}
+          nextLedger.contributions.reduce(0,{$0+$1.samples.count})<=voiceprintMaximumContributionSamples else{return rejectedAutomatic(old,reason:"capacity",before:before,cache:cache,isCurrent:isCurrent)}
     let next=try archiveWithVoiceLedger(old,ledger:nextLedger,domain:domain)
     return VoiceprintAutomaticLearningResult(archive:next,accepted:true,reason:nil,before:before,after:after)
 }

@@ -178,6 +178,8 @@ final class VoiceprintRecommendationService {
         guard !eligible.isEmpty else{return []}
         var matcher=VoiceprintMatcher(archive:human);matcher.reset(session:result.session);matcher.importSavedEvidence(eligible)
         var next=old,report:[[String:Any]]=[]
+        // Every candidate replays the same human labels; share that work across them.
+        let replayCache=VoiceprintAutomaticReplayCache()
         for key in Set(eligible.map(\.key)).sorted(by:{[$0.source,$0.epoch,$0.identity].joined() < [$1.source,$1.epoch,$1.identity].joined()}) {
             guard learningPolicy.isEnabled,job.isCurrent(token) else{throw SpeakerRefinementJobError.cancelled}
             // A source is learned once; reopening it must not repeat the replay.
@@ -191,7 +193,7 @@ final class VoiceprintRecommendationService {
             guard support.count==candidate.support.count else{continue}
             let anchors=next.learning!.contributions.filter{$0.automatic==nil && $0.personID==candidate.personID && !next.learning!.revokedConfirmationIDs.contains($0.confirmationID)}.map(\.confirmationID).sorted()
             let proposal=VoiceprintAutomaticCandidate(personID:candidate.personID,key:key,support:support,anchorConfirmationIDs:anchors,sourceArchiveRevision:next.revision)
-            let decision=try proposeAutomaticVoiceprintContribution(next,candidate:proposal,domain:store.domain,isCurrent:{self.learningPolicy.isEnabled && job.isCurrent(token)})
+            let decision=try proposeAutomaticVoiceprintContribution(next,candidate:proposal,domain:store.domain,replayCache:replayCache,isCurrent:{self.learningPolicy.isEnabled && job.isCurrent(token)})
             if decision.accepted {
                 next=decision.archive
                 report.append(["name":candidate.name,"status":"automatic_verified","samples":support.count,"before_correct":decision.before.correct,"after_correct":decision.after.correct])

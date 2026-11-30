@@ -2610,6 +2610,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         if CommandLine.arguments.count==5,CommandLine.arguments[1]=="--automatic-voice-replay",Credential.offline {
             do {let checks=try voiceprintAutomaticFrozenFeatureReplay(archiveURL:URL(fileURLWithPath:CommandLine.arguments[2]),featureDirectory:URL(fileURLWithPath:CommandLine.arguments[3]),candidateResultsURL:URL(fileURLWithPath:CommandLine.arguments[4]));print(String(data:try JSONSerialization.data(withJSONObject:["checks":checks,"passed":checks.count,"capture":false,"cloud":false,"original_files_modified":false],options:.sortedKeys),encoding:.utf8)!)}catch{print("automatic-voice-replay-failed: \(error)");exit(1)};return
         }
+        if CommandLine.arguments.count==4,CommandLine.arguments[1]=="--automatic-voice-scale",Credential.offline,let percent=Int(CommandLine.arguments[2]),let sources=Int(CommandLine.arguments[3]) {
+            do {let result=try voiceprintAutomaticLearningScaleReport(percent:percent,candidates:sources);print(String(data:try JSONSerialization.data(withJSONObject:result,options:.sortedKeys),encoding:.utf8)!)}catch{print("automatic-voice-scale-failed: \(error)");exit(1)};return
+        }
         if CommandLine.arguments.count==4,CommandLine.arguments[1]=="--group-voice-replay",Credential.offline {
             do {let result=try voiceprintGroupFrozenReplay(archiveURL:URL(fileURLWithPath:CommandLine.arguments[2]),featureDirectory:URL(fileURLWithPath:CommandLine.arguments[3]));print(String(data:try JSONSerialization.data(withJSONObject:result,options:.sortedKeys),encoding:.utf8)!)}catch{print("group-voice-replay-failed: \(error)");exit(1)};return
         }

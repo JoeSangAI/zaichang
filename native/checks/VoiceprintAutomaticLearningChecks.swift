@@ -87,6 +87,7 @@ func voiceprintAutomaticLearningChecks()throws->[String] {
     try check(disabledArchive.scores(vector(90),excludingSession:"query").first?.0==disabled.id,"disabled_person_remains_a_negative_competitor")
     let disabledCandidate=try proposeAutomaticVoiceprintContribution(disabledArchive,candidate:candidate("disabled",disabled.id,key("disabled-source"),90,[],disabledArchive.revision),domain:domain)
     try check(!disabledCandidate.accepted && disabledCandidate.reason=="unknown_or_disabled_person","disabled_person_cannot_gain_automatic_support")
+    checks+=try voiceprintAutomaticLearningScaleChecks()
     return checks
 }
 
@@ -241,4 +242,360 @@ func voiceprintGroupFrozenReplay(archiveURL:URL,featureDirectory:URL)throws->[St
         out[name]=["rows":rows.count,"strict":strict,"group":group]
     }
     return out
+}
+
+// MARK: synthetic archive of realistic shape (generated vectors only)
+
+private struct SyntheticVoiceRandom {
+    var state:UInt64
+    mutating func next()->UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z=state
+        z=(z ^ (z>>30)) &* 0xBF58476D1CE4E5B9
+        z=(z ^ (z>>27)) &* 0x94D049BB133111EB
+        return z ^ (z>>31)
+    }
+    mutating func below(_ bound:Int)->Int {Int(next() % UInt64(bound))}
+    mutating func unit()->Double {Double(next()>>11)/Double(1<<53)}
+    mutating func uuid()->String {
+        var bytes=(0..<16).map{_ in UInt8(truncatingIfNeeded:next())}
+        bytes[6]=(bytes[6]&0x0f)|0x40;bytes[8]=(bytes[8]&0x3f)|0x80
+        let hex=bytes.map{String(format:"%02X",$0)}.joined()
+        return "\(hex.prefix(8))-\(hex.dropFirst(8).prefix(4))-\(hex.dropFirst(12).prefix(4))-\(hex.dropFirst(16).prefix(4))-\(hex.dropFirst(20).prefix(12))"
+    }
+}
+struct SyntheticVoiceLearningFixture {
+    struct Source {let person:String;let key:SessionSpeakerKey;let support:[VoiceprintAutomaticSupport]}
+    let domain:String
+    let archive:VoiceprintArchive
+    let sources:[Source]
+    // Confirmations per person, as the reference tables group them.
+    let manualCounts:[Int]
+}
+// People come in six kinds so the replay meets every outcome: a lone voice
+// with one far confirmation that a candidate can bring within reach, two
+// voices 90 degrees apart with a confirmation halfway, and the same shapes
+// with spread-out samples in two recording conditions. Sample counts fall off
+// steeply from the first person, like an archive that grew with use.
+func syntheticVoiceLearningFixture(percent:Int,candidates:Int)throws->SyntheticVoiceLearningFixture {
+    let domain="synthetic_model_output",time="2026-10-08T12:00:00Z"
+    var random=SyntheticVoiceRandom(state:0x5EED_0000 &+ UInt64(percent))
+    let peopleCount=max(6,min(48,48*percent/100)),sessionCount=max(6,72*percent/100)
+    func vector(plane:Int,degrees:Double,spare:Int?)->[Double] {
+        let angle=degrees * .pi / 180,side=spare == nil ? 0.0:0.15,main=(1-side*side).squareRoot()
+        var v=[Double](repeating:0,count:192)
+        v[2*plane]=cos(angle)*main;v[2*plane+1]=sin(angle)*main
+        if let spare {v[128+spare]=side}
+        return v
+    }
+    struct Shape {let id:String;let name:String;let plane:Int;let base:Double;let toward:Double;let spread:Bool}
+    var shapes:[Shape]=[],plane=0
+    for index in 0..<peopleCount {
+        let kind=index%6
+        if kind==2 || kind==5 {
+            shapes.append(Shape(id:random.uuid(),name:"合成人物\(index)",plane:plane-1,base:90,toward:-1,spread:kind==5))
+        } else {
+            shapes.append(Shape(id:random.uuid(),name:"合成人物\(index)",plane:plane,base:0,toward:1,spread:kind>=3))
+            plane+=1
+        }
+    }
+    var slots:[String:Int]=[:]
+    func place(_ session:String,_ count:Int,reuse:Bool)->[Int] {
+        let used=slots[session] ?? 0
+        if reuse,used>=count {return Array(0..<count)}
+        slots[session]=used+count
+        return Array(used..<(used+count))
+    }
+    func sample(_ shape:Shape,_ session:String,_ slot:Int,offset:Double,epoch:String="epoch")->VoiceprintSample {
+        let spare:Int?=shape.spread ? random.below(64):nil
+        return VoiceprintSample(session:session,source:"mic",epoch:epoch,start:Double(slot*5),end:Double(slot*5+2),vector:vector(plane:shape.plane,degrees:shape.base+shape.toward*offset,spare:spare))
+    }
+    var baseline:[VoiceprintPerson]=[],contributions:[VoiceprintLearningContribution]=[],revoked:[String]=[],manualCounts:[Int]=[]
+    for (index,shape) in shapes.enumerated() {
+        if index<3 {
+            let session="base-\(index)"
+            baseline.append(VoiceprintPerson(id:shape.id,name:shape.name,authorizedAt:time,enabled:true,samples:place(session,8,reuse:false).map{sample(shape,session,$0,offset:0)}))
+        }
+        var remaining=max(index<3 ? 0:6,Int(Double(228*percent/100)/pow(Double(index+1),1.2))),own=0
+        while remaining>0 {
+            let count=min(remaining,1+random.below(6)),session="meeting-\(random.below(sessionCount))"
+            // Some confirmations sit on speech another one already covers.
+            let second=shape.spread && random.below(3)==0
+            let rows=place(session,count,reuse:random.below(20)==0).map{slot in
+                sample(shape,session,slot,offset:shape.spread ? (second ? 36+8*random.unit():-10+20*random.unit()):0)
+            }
+            let id=random.uuid()
+            contributions.append(VoiceprintLearningContribution(confirmationID:id,personID:shape.id,name:shape.name,confirmedAt:time,samples:rows))
+            if random.below(12)==0 {revoked.append(id)} else {own+=count}
+            remaining-=count
+        }
+        // One confirmation short of a name: 53.84 degrees from a lone voice,
+        // or halfway between two voices.
+        let far="far-\(index)",id=random.uuid()
+        contributions.append(VoiceprintLearningContribution(confirmationID:id,personID:shape.id,name:shape.name,confirmedAt:time,samples:[sample(shape,far,0,offset:index%3==0 ? 53.84:45)]))
+        manualCounts.append(own+1)
+    }
+    // Automatic evidence already in the ledger: one in use, one whose speech a
+    // later confirmation covers.
+    for (index,shape) in shapes.enumerated() where index%6==3 {
+        guard let anchor=contributions.first(where:{$0.personID==shape.id && !revoked.contains($0.confirmationID)}) else{continue}
+        for (session,slots) in [("earlier-\(index)",[0,1,2]),(anchor.session,[0,1,2])] {
+            let key=SessionSpeakerKey(session:session,source:"mic",epoch:"earlier-epoch",identity:"slot:\(index%8)")
+            let rows=slots.map{sample(shape,session,$0,offset:4,epoch:key.epoch)}
+            let refs=slots.map{VoiceprintEvidenceRef(id:"earlier-\(index)-\(session)-\($0)",revision:0)}
+            let before=VoiceprintAutomaticReplay(correct:1,wrong:0,unknown:1,lostPreviouslyCorrect:0,newlyWrong:0)
+            let after=VoiceprintAutomaticReplay(correct:2,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)
+            let evidence=VoiceprintAutomaticEvidence(key:key,support:refs,anchorConfirmationIDs:[anchor.confirmationID],sourceArchiveRevision:1,replayBefore:before,replayAfter:after)
+            contributions.append(VoiceprintLearningContribution(confirmationID:automaticContributionID(personID:shape.id,key:key,support:refs),personID:shape.id,name:shape.name,confirmedAt:time,samples:rows,automatic:evidence))
+        }
+    }
+    var overrides:[String:Bool]=[:]
+    if let last=shapes.last {overrides[last.id]=false}
+    let ledger=VoiceprintLearningLedger(baseline:baseline,contributions:contributions,revokedConfirmationIDs:revoked,enabledOverrides:overrides)
+    let archive=try archiveWithVoiceLedger(nil,ledger:ledger,domain:domain)
+    var sources:[SyntheticVoiceLearningFixture.Source]=[]
+    for index in 0..<candidates {
+        let who=index%peopleCount,shape=shapes[who],round=index/peopleCount
+        let offset:Double=who%3==0 ? [51.68,51.68,20][round%3]:[36.87,0,20][round%3]
+        let key=SessionSpeakerKey(session:"candidate-\(index)",source:"mic",epoch:"candidate-epoch",identity:"slot:\(index%8)")
+        let support=(0..<3).map {i in
+            VoiceprintAutomaticSupport(evidence:VoiceprintEvidenceRef(id:"candidate-\(index)-\(i)",revision:0),sample:sample(shape,key.session,i,offset:offset+(shape.spread ? Double(i):0),epoch:key.epoch))
+        }
+        sources.append(.init(person:shape.id,key:key,support:support))
+    }
+    return SyntheticVoiceLearningFixture(domain:domain,archive:archive,sources:sources,manualCounts:manualCounts)
+}
+
+struct SyntheticVoiceLearningRun {
+    var archive:VoiceprintArchive
+    var results:[VoiceprintAutomaticLearningResult]=[]
+    var starts:[VoiceprintArchive]=[]
+    var outcomes:[String]=[]
+    var replays=0,comparisons=0
+}
+// The same loop the app runs after a meeting: each source is proposed against
+// the archive the previous one left.
+func syntheticVoiceLearningRun(_ fixture:SyntheticVoiceLearningFixture,shared:Bool)throws->SyntheticVoiceLearningRun {
+    var run=SyntheticVoiceLearningRun(archive:fixture.archive)
+    let cache=VoiceprintAutomaticReplayCache()
+    for source in fixture.sources {
+        let ledger=run.archive.learning!
+        let anchors=ledger.contributions.filter{$0.automatic==nil && $0.personID==source.person && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}.map(\.confirmationID).sorted()
+        let candidate=VoiceprintAutomaticCandidate(personID:source.person,key:source.key,support:source.support,anchorConfirmationIDs:anchors,sourceArchiveRevision:run.archive.revision)
+        let result=try proposeAutomaticVoiceprintContribution(run.archive,candidate:candidate,domain:fixture.domain,now:Date(timeIntervalSince1970:1_800_000_000),replayCache:shared ? cache:nil)
+        run.starts.append(run.archive);run.results.append(result)
+        run.outcomes.append("\(result.accepted ? "accepted":result.reason ?? "none") \(result.before.correct)/\(result.before.wrong)/\(result.before.unknown) \(result.after.correct)/\(result.after.wrong)/\(result.after.unknown)/\(result.after.lostPreviouslyCorrect)/\(result.after.newlyWrong)")
+        if result.accepted {run.archive=result.archive}
+    }
+    run.replays=cache.replays;run.comparisons=cache.comparisons
+    return run
+}
+
+// MARK: reference replay. The plain form of the rules: every table is built on
+// its own and every pair is compared each time. The app's faster path must
+// give exactly these answers.
+
+private func referenceSimilarity(_ a:VoiceprintSample,_ b:VoiceprintSample)->Double {
+    zip(a.vector,b.vector).reduce(0.0){$0+$1.0*$1.1}
+}
+private func referenceLearnedSamples(_ values:[VoiceprintSample])->[VoiceprintSample] {
+    var groups:[[VoiceprintSample]]=[]
+    for sample in uniqueVoiceSamples(values) {
+        if let index=groups.firstIndex(where:{$0.allSatisfy{referenceSimilarity($0,sample)>=0.60}}) {groups[index].append(sample)}
+        else {groups.append([sample])}
+    }
+    let eligible=groups.filter{$0.count>=3}.flatMap{$0}
+    return uniqueVoiceSamples(values).filter{eligible.contains($0)}
+}
+private func referenceHumanSamples(_ archive:VoiceprintArchive,_ person:VoiceprintPerson,excludingSession:String?)->[VoiceprintSample] {
+    guard let ledger=archive.learning else{return person.samples.filter{$0.session != excludingSession}}
+    let original=(ledger.baseline.first{$0.id==person.id}?.samples ?? []).filter{$0.session != excludingSession}
+    let manual=ledger.contributions.filter {
+        $0.personID==person.id && $0.automatic==nil &&
+        !ledger.revokedConfirmationIDs.contains($0.confirmationID)
+    }.flatMap(\.samples).filter{$0.session != excludingSession}
+    return original+uniqueVoiceSamples(referenceLearnedSamples(manual)).filter {sample in
+        !original.contains(where:{voiceSampleOverlap($0,sample)})
+    }
+}
+private func referenceAutomaticSamples(_ archive:VoiceprintArchive,personID:String)->[VoiceprintSample] {
+    guard let ledger=archive.learning else{return []}
+    let allManual=ledger.contributions.filter{$0.automatic==nil && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}.flatMap(\.samples)
+    let active=ledger.contributions.reversed().filter { contribution in
+        guard contribution.personID==personID,!ledger.revokedConfirmationIDs.contains(contribution.confirmationID),
+              let evidence=contribution.automatic else{return false}
+        let anchors=Set(ledger.contributions.filter{$0.automatic==nil && $0.personID==personID && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}.map(\.confirmationID))
+        guard evidence.anchorConfirmationIDs.allSatisfy(anchors.contains),
+              (evidence.anchorConfirmationIDs.isEmpty && ledger.baseline.contains(where:{$0.id==personID}) || !evidence.anchorConfirmationIDs.isEmpty) else{return false}
+        return !contribution.samples.contains(where:{auto in allManual.contains(where:{voiceSampleOverlap($0,auto)})})
+    }
+    var selected:[VoiceprintSample]=[]
+    let human=(archive.people.first(where:{$0.id==personID})?.samples ?? [])
+    for sample in active.flatMap(\.samples) {
+        guard selected.count<voiceprintMaximumAutomaticSamplesPerPerson,
+              !human.contains(where:{voiceSampleOverlap($0,sample)}),
+              !selected.contains(where:{voiceSampleOverlap($0,sample)}) else{continue}
+        selected.append(sample)
+    }
+    return selected
+}
+private struct ReferenceVoiceTable {
+    let rows:[(id:String,vectors:[[Double]])]
+    init(archive:VoiceprintArchive,excludingSession:String?,includingAutomatic:Bool) {
+        rows=archive.people.map {p in
+            let automatic=includingAutomatic ? Array(referenceAutomaticSamples(archive,personID:p.id).prefix(voiceprintMaximumAutomaticSamplesPerPerson)) : []
+            let references=uniqueVoiceSamples(referenceHumanSamples(archive,p,excludingSession:excludingSession) + automatic)
+            return (p.id,references.filter{$0.session != excludingSession}.map(\.vector))
+        }
+    }
+    func scores(_ vector:[Double])->[(String,Double)] {
+        rows.compactMap {row in
+            let scores=row.vectors.map{other in zip(vector,other).reduce(0.0){$0+$1.0*$1.1}}.sorted(by:>)
+            guard scores.count>=3 else{return nil}
+            return (row.id,(scores[0]+scores[1])/2)
+        }.sorted{$0.1>$1.1}
+    }
+}
+private func referenceLabels(_ ledger:VoiceprintLearningLedger)->[(sample:VoiceprintSample,personID:String)] {
+    let manual=ledger.contributions.filter{$0.automatic==nil && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}
+    var rows:[(VoiceprintSample,String)]=[]
+    for person in ledger.baseline {for sample in person.samples {
+        if rows.contains(where:{voiceSampleOverlap($0.0,sample)}) {continue}
+        rows.append((sample,person.id))
+    }}
+    for contribution in manual {for sample in contribution.samples {
+        if rows.contains(where:{voiceSampleOverlap($0.0,sample) && $0.1==contribution.personID}) {continue}
+        rows.append((sample,contribution.personID))
+    }}
+    return rows
+}
+private func referenceReplay(_ archive:VoiceprintArchive)->VoiceprintAutomaticReplay {
+    let labels=referenceLabels(archive.learning!)
+    var tables:[String:ReferenceVoiceTable]=[:]
+    var correct=0,wrong=0,unknown=0
+    for row in labels {
+        let colliding=labels.filter{voiceSampleOverlap($0.sample,row.sample)}
+        guard Set(colliding.map(\.personID)).count==1 else{continue}
+        let table=tables[row.sample.session] ?? ReferenceVoiceTable(archive:archive,excludingSession:row.sample.session,includingAutomatic:true)
+        tables[row.sample.session]=table
+        let scores=table.scores(row.sample.vector)
+        guard let best=scores.first,best.1>=0.60,
+              best.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{unknown+=1;continue}
+        if best.0==row.personID {correct+=1}else{wrong+=1}
+    }
+    return VoiceprintAutomaticReplay(correct:correct,wrong:wrong,unknown:unknown,lostPreviouslyCorrect:0,newlyWrong:0)
+}
+private func referenceComparison(_ after:VoiceprintAutomaticReplay,beforeArchive:VoiceprintArchive,afterArchive:VoiceprintArchive)->VoiceprintAutomaticReplay {
+    let labels=referenceLabels(beforeArchive.learning!)
+    var oldTables:[String:ReferenceVoiceTable]=[:],freshTables:[String:ReferenceVoiceTable]=[:]
+    var lost=0,newWrong=0
+    for row in labels {
+        let colliding=labels.filter{voiceSampleOverlap($0.sample,row.sample)}
+        guard Set(colliding.map(\.personID)).count==1 else{continue}
+        let session=row.sample.session
+        let oldTable=oldTables[session] ?? ReferenceVoiceTable(archive:beforeArchive,excludingSession:session,includingAutomatic:true)
+        let freshTable=freshTables[session] ?? ReferenceVoiceTable(archive:afterArchive,excludingSession:session,includingAutomatic:true)
+        oldTables[session]=oldTable;freshTables[session]=freshTable
+        func classification(_ scores:[(String,Double)])->String? {
+            guard let top=scores.first,top.1>=0.60,top.1-(scores.dropFirst().first?.1 ?? 0)>=0.14 else{return nil}
+            return top.0
+        }
+        let oldResult=classification(oldTable.scores(row.sample.vector)),newResult=classification(freshTable.scores(row.sample.vector))
+        if oldResult==row.personID && newResult != row.personID {lost+=1}
+        if oldResult == nil && newResult != nil && newResult != row.personID {newWrong+=1}
+    }
+    return VoiceprintAutomaticReplay(correct:after.correct,wrong:after.wrong,unknown:after.unknown,lostPreviouslyCorrect:lost,newlyWrong:newWrong)
+}
+// The archive a candidate would leave, as far as matching can tell.
+private func referenceProbe(_ old:VoiceprintArchive,_ source:SyntheticVoiceLearningFixture.Source)->VoiceprintArchive {
+    var ledger=old.learning!
+    let support=source.support.sorted{$0.evidence.id<$1.evidence.id}
+    let zero=VoiceprintAutomaticReplay(correct:0,wrong:0,unknown:0,lostPreviouslyCorrect:0,newlyWrong:0)
+    let anchors=ledger.contributions.filter{$0.automatic==nil && $0.personID==source.person && !ledger.revokedConfirmationIDs.contains($0.confirmationID)}.map(\.confirmationID).sorted()
+    let evidence=VoiceprintAutomaticEvidence(key:source.key,support:support.map(\.evidence),anchorConfirmationIDs:anchors,sourceArchiveRevision:old.revision,replayBefore:zero,replayAfter:zero)
+    ledger.contributions.append(VoiceprintLearningContribution(confirmationID:automaticContributionID(personID:source.person,key:source.key,support:support.map(\.evidence)),personID:source.person,name:"-",confirmedAt:"-",samples:support.map(\.sample),automatic:evidence))
+    return VoiceprintArchive(schema:2,partition:old.partition,inputKind:old.inputKind,revision:old.revision+1,people:old.people,learning:ledger)
+}
+
+private func voiceLearningCPUSeconds()->Double {Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID))/1e9}
+
+func voiceprintAutomaticLearningScaleChecks()throws->[String] {
+    var checks:[String]=[]
+    func check(_ value:Bool,_ name:String)throws {guard value else{throw Failure(code:name)};checks.append(name)}
+    let small=try syntheticVoiceLearningFixture(percent:12,candidates:12)
+    let ledger=small.archive.learning!
+    let labels=referenceLabels(ledger)
+
+    // Every table the app builds, for any excluded meeting, scores exactly as
+    // the plain construction does.
+    let humanOnly=VoiceprintArchive(schema:1,partition:small.archive.partition,inputKind:small.archive.inputKind,revision:small.archive.revision,people:small.archive.people,learning:nil)
+    var sessions:[String?]=[nil,"no-such-meeting"]
+    for row in labels where !sessions.contains(row.sample.session) {sessions.append(row.sample.session)}
+    for contribution in ledger.contributions where !sessions.contains(contribution.session) {sessions.append(contribution.session)}
+    let probes=stride(from:0,to:labels.count,by:max(1,labels.count/24)).map{labels[$0].sample.vector}
+    func same(_ a:[(String,Double)],_ b:[(String,Double)])->Bool {
+        a.count==b.count && zip(a,b).allSatisfy{$0.0==$1.0 && $0.1.bitPattern==$1.1.bitPattern}
+    }
+    var tablesMatch=true
+    for session in sessions {
+        for (archive,automatic) in [(small.archive,true),(small.archive,false),(humanOnly,false)] {
+            let expected=ReferenceVoiceTable(archive:archive,excludingSession:session,includingAutomatic:automatic)
+            let actual=VoiceprintReferenceTable(archive:archive,excludingSession:session,includingAutomatic:automatic)
+            for probe in probes where !same(expected.scores(probe),actual.scores(probe)) {tablesMatch=false}
+        }
+    }
+    try check(tablesMatch,"reference_tables_score_exactly_as_the_plain_construction_for_every_excluded_meeting")
+
+    // A whole learning pass decides every source the same way, with the same
+    // counts, whether or not the replay work is shared between sources.
+    let shared=try syntheticVoiceLearningRun(small,shared:true),alone=try syntheticVoiceLearningRun(small,shared:false)
+    var replayMatches=true,plain:[Int:VoiceprintAutomaticReplay]=[:]
+    for (index,result) in shared.results.enumerated() {
+        let start=shared.starts[index]
+        // A rejected source leaves the archive, and so its plain replay, as it was.
+        let before=plain[start.revision] ?? referenceReplay(start)
+        plain[start.revision]=before
+        if result.before != before {replayMatches=false}
+        guard result.accepted || result.reason=="replay_gate" else{continue}
+        let probe=referenceProbe(start,small.sources[index])
+        let after=referenceComparison(referenceReplay(probe),beforeArchive:start,afterArchive:probe)
+        if result.after != after {replayMatches=false}
+        let passes=after.correct>result.before.correct && after.lostPreviouslyCorrect==0 && after.wrong<=result.before.wrong && after.newlyWrong==0
+        if result.accepted != passes {replayMatches=false}
+    }
+    try check(replayMatches,"learning_pass_counts_and_decisions_equal_the_plain_replay")
+    try check(shared.outcomes==alone.outcomes && shared.archive.learning==alone.archive.learning && shared.archive.people==alone.archive.people && shared.archive.revision==alone.archive.revision,"sharing_replay_work_between_sources_changes_no_decision")
+    let reasons=Set(shared.results.map{$0.accepted ? "accepted":$0.reason ?? ""})
+    try check(reasons.isSuperset(of:["accepted","replay_gate","human_match_gate","unknown_or_disabled_person"]) && shared.results.contains{$0.after.newlyWrong>0},"synthetic_pass_exercises_accepting_and_rejecting_outcomes")
+
+    // Cost: an archive state is replayed once, and each pair of one person's
+    // confirmations is compared at most once for it, however many meetings
+    // the labels come from.
+    func pairs(_ fixture:SyntheticVoiceLearningFixture)->Int {fixture.manualCounts.reduce(0){$0+$1*($1-1)/2}}
+    try check(shared.replays<=small.sources.count+1 && shared.comparisons<=shared.replays*pairs(small),"each_archive_state_is_replayed_once_and_each_pair_compared_once")
+    // Twice the archive is about four times the label-by-reference comparisons
+    // for each state; rebuilding tables per meeting made it far steeper.
+    // Measured on this thread's own processor time, so other work on the
+    // machine does not count.
+    var perState:[Double]=[]
+    for percent in [25,50] {
+        let fixture=try syntheticVoiceLearningFixture(percent:percent,candidates:12)
+        let started=voiceLearningCPUSeconds()
+        let run=try syntheticVoiceLearningRun(fixture,shared:true)
+        perState.append((voiceLearningCPUSeconds()-started)/Double(max(1,run.replays)))
+    }
+    try check(perState[1]<=perState[0]*6,"doubling_the_archive_costs_at_most_six_times_per_replayed_state")
+    return checks
+}
+
+// Developer measurement on a synthetic archive: `percent` 100 is about the
+// size of a long-used archive (48 people, some 900 confirmations, 72 meetings).
+func voiceprintAutomaticLearningScaleReport(percent:Int,candidates:Int)throws->[String:Any] {
+    let fixture=try syntheticVoiceLearningFixture(percent:percent,candidates:candidates)
+    let ledger=fixture.archive.learning!
+    let wall=Date(),cpu=voiceLearningCPUSeconds()
+    let run=try syntheticVoiceLearningRun(fixture,shared:true)
+    return ["percent":percent,"people":fixture.archive.people.count,"confirmations":fixture.manualCounts.reduce(0,+),"meetings":Set(ledger.contributions.map(\.session)).count,
+            "sources":candidates,"seconds":(Date().timeIntervalSince(wall)*100).rounded()/100,"cpu_seconds":((voiceLearningCPUSeconds()-cpu)*100).rounded()/100,
+            "replays":run.replays,"comparisons":run.comparisons,"outcomes":run.outcomes,"capture":false,"cloud":false]
 }
