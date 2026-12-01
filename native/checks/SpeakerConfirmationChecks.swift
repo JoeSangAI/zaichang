@@ -170,7 +170,13 @@ import AppKit
     try check(whole.naming.displayName(speaker:slot2)==nil,"a_different_voice_does_not_follow")
     try check(whole.naming.voiceConfirmations.allSatisfy{record in record.segmentIDs.allSatisfy{whole.naming.key(segment:$0)==slot0}},"a_followed_slot_is_never_a_training_label")
     try check(!whole.naming.voiceConfirmations.contains{$0.segmentIDs.contains("w-9")},"turns_after_naming_wait_for_the_end_of_capture")
-    try check(whole.naming.extendSpeakerConfirmations(session:wholeSession) && whole.naming.voiceConfirmations.contains{$0.segmentIDs.contains("w-9")} && !whole.naming.extendSpeakerConfirmations(session:wholeSession),"end_of_capture_covers_turns_said_since_naming_once")
+    // A voice number can move to a new speaker: an inherited name is learned
+    // only where the voice check heard that person (2026-12-01).
+    try check(!whole.naming.extendSpeakerConfirmations(session:wholeSession) && !whole.naming.voiceConfirmations.contains{$0.segmentIDs.contains("w-9")},"an_inherited_name_alone_is_never_learned")
+    try check(!whole.naming.isPersonallyNamed(segment:"w-9") && whole.naming.isPersonallyNamed(segment:"w-2"),"a_later_turn_of_a_named_voice_is_not_a_confirmation")
+    whole.naming.applyVoiceChecks(["w-9":"合成甲"])
+    try check(whole.naming.extendSpeakerConfirmations(session:wholeSession) && whole.naming.voiceConfirmations.contains{$0.segmentIDs.contains("w-9")} && !whole.naming.extendSpeakerConfirmations(session:wholeSession),"end_of_capture_covers_turns_the_voice_check_heard_once")
+    whole.naming.applyVoiceChecks([:])
     // A line of someone already named asks about that line; the voice keeps its name.
     try check(whole.textView(whole.output,clickedOnLink:speakerLinkPrefix+"w-0",at:0) && whole.confirmationController!.field.stringValue.isEmpty && whole.confirmationController!.lineScopeForChecks==0,"a_named_line_opens_on_this_line_only")
     try check(whole.confirmationController!.wholeForChecks() && whole.confirmationController!.field.stringValue=="合成甲","choosing_the_whole_meeting_prefills_the_name")

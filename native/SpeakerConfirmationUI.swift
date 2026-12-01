@@ -87,7 +87,7 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
             quickCandidate=candidate;quickKey=key
         }
         selectedPerson=owner.naming.personReference(segment:segment)
-        field.stringValue=owner.confirmationDrafts[draftKey] ?? owner.naming.displayName(segment:segment)?.value ?? ""
+        field.stringValue=owner.confirmationDrafts[draftKey] ?? owner.naming.displayName(segment:segment)?.editableValue ?? ""
         if let candidate=quickCandidate {field.stringValue=candidate.name}
         if field.stringValue != selectedPerson?.name {selectedPerson=nil}
         let distinct=Set(groupIDs.compactMap{owner.naming.name(segment:$0)})
@@ -455,7 +455,7 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
         let name=voiceSpellings.first{$0.spelling.lowercased()==typed.lowercased()}?.name ?? typed
         let previous=owner.naming
         // How 在场 wrote this name before the owner picked an ontology person; sent back once saved.
-        let heard=(speakerKey.flatMap{owner.naming.displayName(speaker:$0)?.value} ?? owner.naming.displayName(segment:openedSegment)?.value ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
+        let heard=(speakerKey.flatMap{owner.naming.displayName(speaker:$0)?.value} ?? owner.naming.displayName(segment:openedSegment)?.editableValue ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         let person=selectedPerson.flatMap{$0.name==name && misrecognitionWorthReporting(heard:heard,person:$0) ? $0:nil}
         let confirmationsBefore=owner.naming.voiceConfirmations.count
         let continuousLearningEnabled=VoiceprintLearningPolicy().isEnabled

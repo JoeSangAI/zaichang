@@ -29,7 +29,7 @@ Swift 使用 macOS 音频接口采集麦克风与电脑声音，并按音轨持�
 
 录音与转写分别维护状态。录音在本机保存；选择云端转写后才进入 ASR 路径。应用按保存的进度恢复或重试未完成内容，不把网络连接成功视作整场转写完成。
 
-人物处理包含本地说话人分段、识别建议与人工确认；原文与说话人整理另有云端 Qwen 路径，处理所需音频片段、转写、人物名单与术语提示。人工修订参与后续展示与导出。原始音频、转写事件与修订各有自己的持久化记录。
+人物处理包含本地说话人分段、识别建议与人工确认；原文与说话人整理另有云端 Qwen 路径，处理所需音频片段、转写、人物名单与术语提示。人工修订参与后续展示与导出。原始音频、转写事件与修订各有自己的持久化记录。实时分段的声音编号可能中途换人，所以名字只沿用、未经人工确认的句子另有本机声音核对（`MeetingVoiceCheck`，录音中最多每两分钟一次，窗口向量缓存在会议目录的 `voice-check-vectors.json`，结果在 `voice-check.json`）：听起来不像沿用名字的句子显示「待确认」，不算人工确认，也不进入持续学习；录音中做出的结果在会后重做一次。
 
 暂停、继续、结束和停止通过信号送达采集进程，由 kqueue 在独立队列上接收，不使用信号处理函数，因此不依赖进程当时哪个线程能响应。采集确认走独立通道；超过安全期限没有确认，上层才强制结束并从已保存的音频恢复。
 
@@ -143,7 +143,7 @@ Python 回归位于 `tests/`，原生检查位于 `native/checks/`。`scripts/of
 
 此接口用于已有归档服务的集成，不是基础安装步骤。完整配置 URL 和 app_id 后显示归档入口；缺失或 URL 非 HTTP(S) 时入口隐藏，准备和同步均不启动。URL 不接受凭据、query 或 fragment。
 
-客户端先 GET `{url}/api/meeting-archives-bootstrap`，只接受 2xx、匹配配置的 `app_id` 和非空 `csrf_token`。之后 POST `{url}/api/meeting-archives/{session}/prepare`，请求体 `{}`，带 `Origin` 与 `X-CSRF-Token`；页面为 `{url}/?page=archive&session=...`。服务需要能读取本机会议投影，负责其自身归档语义与访问控制。在场仅在暂停/结束且转写、整理、投影均已稳定后自动准备；历史阅读保留人工入口，继续录音会废弃旧准备状态。无需此服务的用户不要配置 archive。
+客户端先 GET `{url}/api/meeting-archives-bootstrap`，只接受 2xx、匹配配置的 `app_id` 和非空 `csrf_token`。之后 POST `{url}/api/meeting-archives/{session}/prepare`，请求体 `{}`，带 `Origin` 与 `X-CSRF-Token`；页面为 `{url}/?page=archive&session=...`。服务需要能读取本机会议投影，负责其自身归档语义与访问控制。本机读取器 `meeting_context.py` 的 `Reader.archive_snapshot(session)` 给归档服务一场会的完整快照：最终原文；有笔记时附 `notes`；与助理有过对话时附 `assistant`（本场用户消息和助理已完成的回答、旁听提醒，按时间排列，带上海时间）和 `assistant_name`。概览生成不算对话；没有笔记或对话时快照与旧版逐字节相同。会中查询工具（current、read、search、changes）不返回对话。在场仅在暂停/结束且转写、整理、投影均已稳定后自动准备；历史阅读保留人工入口，继续录音会废弃旧准备状态。无需此服务的用户不要配置 archive。
 
 ## 更新
 

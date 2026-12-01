@@ -437,7 +437,9 @@ extension Delegate {
             let end=item["end_time_known"] as? Bool==false ? nil:item["end"] as? Double
             let parts:[[String:Any]]=turn.parts.map{id,part in
                 let resolved=naming.displayName(segment:id) ?? (naming.key(segment:id) ?? SessionSpeakerKey.from(part)).flatMap{naming.displayName(speaker:$0)}
-                let confirmed=resolved?.origin == .manual
+                // Only lines the user named count as confirmed; a name inherited
+                // from a voice number stays an automatic attribution.
+                let confirmed=resolved?.origin == .manual && naming.isPersonallyNamed(segment:id)
                 var row:[String:Any]=["id":id,"text":part["text"] as? String ?? "","speaker":speakerLabel(id,part),"speaker_confirmed":confirmed,"speaker_name_origin":resolved?.origin.rawValue ?? "anonymous","start":TranscriptTimeline.start(part),"end":part["end_time_known"] as? Bool==false ? NSNull():part["end"] ?? NSNull()]
                 if let final=part["final"] as? Bool {row["final"]=final}
                 row["quality_flags"]=part["quality_flags"] as? [String] ?? []

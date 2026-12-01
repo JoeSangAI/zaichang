@@ -15,6 +15,10 @@ private struct MinimalFixtureTitleProvider:MeetingTitleProvider {
     let detailsChecks = try meetingRecordDetailsChecks()
     try check(detailsChecks >= 27, "meeting_details_status_source_fee_and_audio_evidence")
     let owner=Delegate();owner.previewRenderOnly=true;owner.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification));owner.recoveryRootOverride=directory
+    // ⌘V with nothing editable focused used to forward paste back to this delegate forever.
+    let previousDelegate=NSApp.delegate,previousMock=owner.mock;NSApp.delegate=owner;owner.mock=false;owner.window.makeFirstResponder(nil)
+    owner.paste(nil);NSApp.delegate=previousDelegate;owner.mock=previousMock
+    try check(true,"paste_without_text_focus_returns_instead_of_recursing")
     let session="minimal-ui-fixture",cache=UUID().uuidString
     owner.activeSession=session;owner.currentCacheID=cache
     let folder=directory.appendingPathComponent(cache);let journal=try RecordingJournal(directory:folder,track:"mic",freeSpace:{1_000_000_000});try journal.enqueue(Data(repeating:0,count:3200),at:0);journal.finish();journal.wait();try JSONSerialization.data(withJSONObject:["session":session,"cache_id":cache,"bundle":"*system*"]).write(to:folder.appendingPathComponent("meeting.json"))

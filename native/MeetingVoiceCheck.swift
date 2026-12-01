@@ -1,11 +1,12 @@
 import Foundation
 import CryptoKit
 
-/// After a meeting, every longer stretch is compared with the voices the user
-/// personally named: names typed for one line and lines moved to a person.
-/// A name a voice merely carried (the live diarizer may have mixed people into
-/// it) is never evidence. Local and derived: voice-check.json beside the
-/// meeting; a name the user set for a line always wins, and nothing is renamed.
+/// During and after a meeting, every longer stretch is compared with the
+/// voices the user personally named: names typed for one line and lines moved
+/// to a person. A name a voice merely carried (the live diarizer may have mixed
+/// people into it) is never evidence, and is shown as 待确认 where the voice
+/// does not fit it. Local and derived: voice-check.json beside the meeting; a
+/// name the user set for a line always wins, and nothing is renamed.
 enum MeetingVoiceCheck {
     static let filename="voice-check.json"
     static let method="voice_check_v1"
@@ -20,9 +21,27 @@ enum MeetingVoiceCheck {
     static let lineWindowLimit=4
     // Helper processes are bounded by SpeakerRefinementJob's own ceiling.
     static let helperTimeout:TimeInterval=1800
+    // A name a line only inherited from its voice number is doubted when the
+    // line sounds unlike that person, or clearly more like another named one:
+    // the live diarizer can move a number to a new speaker (2026-12-01: a
+    // presenter shown under the previous speaker's name for half an hour;
+    // his own lines scored 0.63–0.95 against him, hers at most 0.38).
+    static let doubtLabel="待确认"
+    static let doubtScore=0.45
+    static let doubtMargin=0.10
+    // A short line of that voice number follows the nearest judged line of the
+    // same number within this many seconds (2026-12-01: 120 s covered every
+    // stray fragment of the moved number and none of the original speaker's).
+    static let doubtReach=120.0
+    // While recording, the check repeats at most this often; window vectors are
+    // kept beside the meeting so each run embeds only new speech.
+    static let liveInterval:TimeInterval=120
+    static let liveTrailingSeconds=30.0
+    static let vectorFilename="voice-check-vectors.json"
+    static let vectorLimit=20000
 
-    struct Span:Equatable {let id:String;let parent:String;let source:String;let start:Double;let end:Double}
-    struct Verdict:Equatable {let name:String;let score:Double;let margin:Double;let between:Bool}
+    struct Span:Equatable {let id:String;let parent:String;let source:String;let start:Double;let end:Double;var key:String?=nil}
+    struct Verdict:Equatable {let name:String;let score:Double;let margin:Double;let between:Bool;var doubted:String?=nil}
 
     // MARK: names
 
@@ -46,23 +65,46 @@ enum MeetingVoiceCheck {
     /// Lines the user named personally: a typed line name, or a line moved to
     /// a named person. Inherited voice names are left out on purpose.
     static func pinnedNames(_ object:[String:Any])->[String:String] {
-        func key(_ value:Any?)->String? {
-            guard let row=value as? [String:Any] else{return nil}
-            return ["session","source","epoch","identity"].map{row[$0] as? String ?? ""}.joined(separator:"\u{1F}")
-        }
-        var aliases:[String:String]=[:]
-        for row in object["aliases"] as? [[String:Any]] ?? [] {if let from=key(row["from"]),let to=key(row["to"]) {aliases[from]=to}}
-        func canonical(_ value:String)->String {var current=value;for _ in 0..<128 {guard let next=aliases[current],next != current else{break};current=next};return current}
-        var speakers:[String:String]=[:]
-        for row in object["speakers"] as? [[String:Any]] ?? [] {
-            if let k=key(row["key"]),let name=row["name"] as? String,!name.isEmpty {speakers[canonical(k)]=name}
-        }
+        let table=NameTable(object)
         var result:[String:String]=[:]
         for row in object["assignments"] as? [[String:Any]] ?? [] {
-            if let id=row["id"] as? String,let k=key(row["key"]),let name=speakers[canonical(k)] {result[id]=name}
+            if let id=row["id"] as? String,let k=NameTable.key(row["key"]),let name=table.name(key:k) {result[id]=name}
         }
         for (id,name) in object["sentences"] as? [String:String] ?? [:] where !name.isEmpty {result[id]=name}
         return result
+    }
+
+    /// The name each line merely inherits from its voice number. Only the
+    /// check may doubt these; lines the user named are never among them.
+    static func inheritedNames(_ object:[String:Any],spans:[Span])->[String:String] {
+        let table=NameTable(object),pinned=pinnedNames(object)
+        var result:[String:String]=[:]
+        for span in spans where pinned[span.id]==nil && pinned[span.parent]==nil {
+            if let key=span.key,let name=table.name(key:key) {result[span.id]=name}
+        }
+        return result
+    }
+
+    static func speakerKey(event:[String:Any],speaker:[String:Any])->String? {
+        var item=event;item["speaker"]=speaker
+        guard let key=SessionSpeakerKey.from(item) else{return nil}
+        return [key.session,key.source,key.epoch,key.identity].joined(separator:"\u{1F}")
+    }
+
+    private struct NameTable {
+        var aliases:[String:String]=[:],speakers:[String:String]=[:]
+        static func key(_ value:Any?)->String? {
+            guard let row=value as? [String:Any] else{return nil}
+            return ["session","source","epoch","identity"].map{row[$0] as? String ?? ""}.joined(separator:"\u{1F}")
+        }
+        init(_ object:[String:Any]) {
+            for row in object["aliases"] as? [[String:Any]] ?? [] {if let from=Self.key(row["from"]),let to=Self.key(row["to"]) {aliases[from]=to}}
+            for row in object["speakers"] as? [[String:Any]] ?? [] {
+                if let k=Self.key(row["key"]),let name=row["name"] as? String,!name.isEmpty {speakers[canonical(k)]=name}
+            }
+        }
+        func canonical(_ value:String)->String {var current=value;for _ in 0..<128 {guard let next=aliases[current],next != current else{break};current=next};return current}
+        func name(key:String)->String? {speakers[canonical(key)]}
     }
 
     // MARK: decision (pure, tested offline with synthetic vectors)
@@ -87,7 +129,7 @@ enum MeetingVoiceCheck {
     }
 
     /// `vectors` holds normalized window embeddings per span id.
-    static func decide(spans:[Span],pinned:[String:String],vectors:[String:[[Double]]])->[String:Verdict] {
+    static func decide(spans:[Span],pinned:[String:String],vectors:[String:[[Double]]],inherited:[String:String]=[:])->[String:Verdict] {
         func pin(_ span:Span)->String? {pinned[span.id] ?? pinned[span.parent]}
         var byName:[String:[[Double]]]=[:]
         for span in spans {if let name=pin(span) {byName[name,default:[]].append(contentsOf:vectors[span.id] ?? [])}}
@@ -101,10 +143,32 @@ enum MeetingVoiceCheck {
             guard !center.isEmpty else{continue}
             let ranked=profiles.map{($0.key,MeetingAcousticRefinement.dot(center,$0.value.center),$0.value.count)}
                 .sorted{$0.1 != $1.1 ? $0.1>$1.1 : $0.0<$1.0}
-            guard let best=ranked.first,best.2>=2,best.1>=minimumScore else{continue}
-            let margin=best.1-(ranked.dropFirst().first?.1 ?? 0)
-            guard margin>=minimumMargin else{continue}
-            verdicts[span.id]=Verdict(name:best.0,score:best.1,margin:margin,between:false)
+            if let best=ranked.first,best.2>=2,best.1>=minimumScore {
+                let margin=best.1-(ranked.dropFirst().first?.1 ?? 0)
+                if margin>=minimumMargin {verdicts[span.id]=Verdict(name:best.0,score:best.1,margin:margin,between:false);continue}
+            }
+            // Not clearly anyone: the inherited name still has to fit the voice.
+            guard let own=inherited[span.id],let profile=profiles[own],profile.count>=2 else{continue}
+            let score=MeetingAcousticRefinement.dot(center,profile.center)
+            let other=ranked.first(where:{$0.0 != own && $0.2>=2})?.1 ?? -1
+            if score<doubtScore || other-score>=doubtMargin {
+                verdicts[span.id]=Verdict(name:doubtLabel,score:score,margin:other-score,between:false,doubted:own)
+            }
+        }
+        // A line too short to judge keeps its voice number's nearest judged
+        // line: doubted there means doubted here. Nothing else changes.
+        var judged:[String:[Span]]=[:]
+        for span in spans {if let key=span.key,let verdict=verdicts[span.id],!verdict.between {judged[key,default:[]].append(span)}}
+        for key in judged.keys {judged[key]!.sort{$0.start<$1.start}}
+        for span in spans where pin(span)==nil && verdicts[span.id]==nil && vectors[span.id]==nil {
+            guard let key=span.key,let own=inherited[span.id],let rows=judged[key] else{continue}
+            let middle=(span.start+span.end)/2
+            func distance(_ row:Span)->Double {abs((row.start+row.end)/2-middle)}
+            var lo=0,hi=rows.count
+            while lo<hi {let mid=(lo+hi)/2;if rows[mid].start<middle {lo=mid+1} else {hi=mid}}
+            let nearest=[lo-1,lo].filter{rows.indices.contains($0)}.map{rows[$0]}.min{distance($0)<distance($1)}
+            guard let nearest,distance(nearest)<=doubtReach,verdicts[nearest.id]?.doubted==own else{continue}
+            verdicts[span.id]=Verdict(name:doubtLabel,score:0,margin:0,between:true,doubted:own)
         }
         // A brief line between two lines of the same person, with no pause,
         // is that person too. Only direct verdicts or the user's own names
@@ -125,7 +189,7 @@ enum MeetingVoiceCheck {
 
     // MARK: helper process
 
-    static func run(folder:URL,session:String,modelURL:URL)throws->[String:Any] {
+    static func run(folder:URL,session:String,modelURL:URL,live:Bool=false)throws->[String:Any] {
         let cacheID=folder.lastPathComponent
         guard UUID(uuidString:cacheID) != nil else{throw Failure(code:"voice_check_scope")}
         let metadata=try SpeakerRefinement.object(folder.appendingPathComponent("meeting.json"))
@@ -146,18 +210,34 @@ enum MeetingVoiceCheck {
                 guard let lo=row["start"] as? Double,let hi=row["end"] as? Double,lo.isFinite,hi.isFinite,lo>=0,hi>lo else{continue}
                 let speaker=row["speaker"] as? [String:Any] ?? [:]
                 if speaker["basis"] as? String=="multiple" || speaker["reason"] as? String=="playback_echo" {continue}
-                spans.append(Span(id:runs.isEmpty ? id:TranscriptTimeline.runID(parent:id,run:row),parent:id,source:source,start:lo,end:hi))
+                spans.append(Span(id:runs.isEmpty ? id:TranscriptTimeline.runID(parent:id,run:row),parent:id,source:source,start:lo,end:hi,
+                                  key:speakerKey(event:event,speaker:speaker)))
             }
         }
         guard spans.count<=30000 else{throw Failure(code:"voice_check_capacity")}
+        // While recording, the newest speech may not be on disk yet: it waits
+        // for the next run instead of being judged from a partial window.
+        if live,let edge=spans.map(\.end).max() {spans=spans.filter{$0.end<=edge-liveTrailingSeconds}}
+        let inherited=inheritedNames(names,spans:spans)
         var result:[String:Any]=["schema":1,"method":method,"session":session,"cache_id":cacheID,"names_sha256":digest,"capture":false,"cloud":false]
+        if live {result["live"]=true}
         let anchors=spans.filter{pinned[$0.id] != nil || pinned[$0.parent] != nil}
         guard Set(anchors.map{pinned[$0.id] ?? pinned[$0.parent]!}).count>=1,!anchors.isEmpty else{
             result["records"]=[[String:Any]]();result["summary"]=["spans":spans.count,"anchors":0,"checked":0,"decided":0];return result
         }
-        let audio=MeetingAcousticRefinement.Audio(folder,origin,false)
+        // While recording the tracks are not sealed yet; only bytes already
+        // written are read, and a window past them is simply skipped.
+        let audio=MeetingAcousticRefinement.Audio(folder,origin,live)
         let backend=try SpeakerEmbeddingBackend(model:modelURL);defer{backend.close()}
+        var cache=VectorCache.load(folder:folder,model:modelURL.lastPathComponent)
+        defer{try? cache.save(folder:folder)}
         func vector(_ source:String,_ lo:Double,_ hi:Double)->[Double]? {
+            let cacheKey=VectorCache.key(source,lo,hi)
+            if let hit=cache.rows[cacheKey] {return hit.map(Double.init)}
+            guard let value=embed(source,lo,hi) else{return nil}
+            cache.insert(cacheKey,value.map(Float.init));return value
+        }
+        func embed(_ source:String,_ lo:Double,_ hi:Double)->[Double]? {
             if audioSourceCoreID(source)=="mic",let ratio=audio.suppression(source,lo,hi),ratio<=MeetingAcousticRefinement.playbackSuppression {return nil}
             guard let pcm=try? audio.window(audio.voiceSource(source),lo,hi) else{return nil}
             let peak=pcm.reduce(Float(0)){max($0,abs($1))},gain=min(Float(16),max(Float(1),0.8/max(peak,0.000001)))
@@ -183,17 +263,67 @@ enum MeetingVoiceCheck {
             let rows=lineWindows(span.start,span.end).compactMap{vector(span.source,$0.0,$0.1)}
             if !rows.isEmpty {vectors[span.id]=rows;checked+=1}
         }
-        let verdicts=decide(spans:spans,pinned:pinned,vectors:vectors)
+        let verdicts=decide(spans:spans,pinned:pinned,vectors:vectors,inherited:inherited)
         result["records"]=verdicts.keys.sorted().map{id -> [String:Any] in
-            let v=verdicts[id]!;return ["id":id,"name":v.name,"score":(v.score*1000).rounded()/1000,"margin":(v.margin*1000).rounded()/1000,"between":v.between]
+            let v=verdicts[id]!
+            var row:[String:Any]=["id":id,"name":v.name,"score":(v.score*1000).rounded()/1000,"margin":(v.margin*1000).rounded()/1000,"between":v.between]
+            if let doubted=v.doubted {row["doubted"]=doubted}
+            return row
         }
-        result["summary"]=["spans":spans.count,"anchors":anchors.count,"checked":checked,"decided":verdicts.count]
+        result["summary"]=["spans":spans.count,"anchors":anchors.count,"checked":checked,"decided":verdicts.count,
+                           "doubted":verdicts.values.filter{$0.name==doubtLabel}.count]
         return result
+    }
+
+    /// Window embeddings already computed for this meeting, so a run during
+    /// recording embeds only new speech. Derived and disposable: a missing,
+    /// damaged or other-model file is simply recomputed.
+    struct VectorCache {
+        let model:String
+        var rows:[String:[Float]]=[:]
+        private var changed=false
+        static func key(_ source:String,_ lo:Double,_ hi:Double)->String {"\(source)|\(Int((lo*1000).rounded()))|\(Int((hi*1000).rounded()))"}
+        init(model:String) {self.model=model}
+        mutating func insert(_ key:String,_ value:[Float]) {
+            guard rows.count<vectorLimit,value.allSatisfy({$0.isFinite}) else{return}
+            rows[key]=value;changed=true
+        }
+        static func load(folder:URL,model:String)->VectorCache {
+            var cache=VectorCache(model:model)
+            let file=folder.appendingPathComponent(vectorFilename)
+            guard let values=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+                  values.isRegularFile==true,values.isSymbolicLink != true,(values.fileSize ?? 0)<=64*1024*1024,
+                  let data=try? Data(contentsOf:file),
+                  let object=try? JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  object["schema"] as? Int==1,object["model"] as? String==model,
+                  let dimension=object["dimension"] as? Int,dimension>0,dimension<=1024,
+                  let keys=object["keys"] as? [String],keys.count<=vectorLimit,
+                  let blob=(object["vectors"] as? String).flatMap({Data(base64Encoded:$0)}),
+                  blob.count==keys.count*dimension*4 else{return cache}
+            let floats=blob.withUnsafeBytes{Array($0.bindMemory(to:Float.self))}
+            for (index,key) in keys.enumerated() {
+                let row=Array(floats[index*dimension..<(index+1)*dimension])
+                if row.allSatisfy({$0.isFinite}) {cache.rows[key]=row}
+            }
+            return cache
+        }
+        func save(folder:URL) throws {
+            guard changed,let dimension=rows.values.first?.count,rows.values.allSatisfy({$0.count==dimension}) else{return}
+            let keys=rows.keys.sorted()
+            var floats:[Float]=[];floats.reserveCapacity(keys.count*dimension)
+            for key in keys {floats.append(contentsOf:rows[key]!)}
+            let blob=floats.withUnsafeBufferPointer{Data(buffer:$0)}
+            let object:[String:Any]=["schema":1,"model":model,"dimension":dimension,"keys":keys,"vectors":blob.base64EncodedString()]
+            let file=folder.appendingPathComponent(vectorFilename)
+            if FileManager.default.fileExists(atPath:file.path),try file.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink==true {throw Failure(code:"voice_check_scope")}
+            try JSONSerialization.data(withJSONObject:object).write(to:file,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+        }
     }
 
     // MARK: reading the result
 
-    struct Checked {let digest:String;let names:[String:String]}
+    struct Checked {let digest:String;let names:[String:String];var live:Bool=false}
 
     static func validated(_ data:Data,session:String,cacheID:String)throws->Checked {
         guard data.count<=8*1024*1024,let object=try JSONSerialization.jsonObject(with:data) as? [String:Any],
@@ -207,7 +337,7 @@ enum MeetingVoiceCheck {
                   !name.isEmpty,name.count<=80,!name.contains("\n"),names[id]==nil else{throw Failure(code:"voice_check_invalid")}
             names[id]=name
         }
-        return Checked(digest:digest,names:names)
+        return Checked(digest:digest,names:names,live:object["live"] as? Bool==true)
     }
 
     /// The saved check, only when it was made for exactly these names.
@@ -221,13 +351,14 @@ enum MeetingVoiceCheck {
         return checked.names
     }
 
-    /// Whether the saved check is missing or was made for other names.
+    /// Whether the saved check is missing, was made for other names, or was
+    /// made while recording (the end of the meeting was not judged yet).
     static func isStale(directory:URL,session:String)->Bool {
         guard let names=try? Data(contentsOf:directory.appendingPathComponent("session-names.json")),
               let object=(try? JSONSerialization.jsonObject(with:names)) as? [String:Any],!pinnedNames(object).isEmpty else{return false}
         guard let data=try? Data(contentsOf:directory.appendingPathComponent(filename)),
               let checked=try? validated(data,session:session,cacheID:directory.lastPathComponent) else{return true}
-        return namesDigest(object) != checked.digest
+        return checked.live || namesDigest(object) != checked.digest
     }
 
     static func write(_ data:Data,directory:URL) throws {

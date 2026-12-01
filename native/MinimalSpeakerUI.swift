@@ -1778,7 +1778,7 @@ extension Delegate {
         var lines:[String:(seconds:Double,id:String,longest:Double)]=[:]
         for turn in readingTurns() {
             for part in turn.parts {
-                guard let shown=naming.displayName(segment:part.0),shown.origin == .manual || shown.origin == .voiceCheck,!seen.contains(shown.value),
+                guard let shown=naming.displayName(segment:part.0),shown.origin == .manual || shown.origin == .voiceCheck,!shown.isDoubt,!seen.contains(shown.value),
                       let start=part.1["start"] as? Double,let end=part.1["end"] as? Double,end>start,end-start<3600 else{continue}
                 var entry=lines[shown.value] ?? (0,part.0,0);entry.seconds+=end-start
                 if end-start>entry.longest {entry.id=part.0;entry.longest=end-start}

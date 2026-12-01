@@ -20,7 +20,7 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
-from runtime_config import data_root
+from runtime_config import assistant_name, data_root
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any, Iterable
@@ -35,6 +35,8 @@ DEADLINE_SECONDS = 3.0
 CURRENT_MAX_AGE_SECONDS = 10.0
 MAX_OUTPUT_CHARS = 16_000
 MAX_LIMIT = 120
+MAX_ASSISTANT_MESSAGES = 5000
+MAX_ASSISTANT_MESSAGE_CHARS = 200_000
 LIVE_PHASES = {"recording", "paused"}
 ALL_PHASES = LIVE_PHASES | {"stopping", "idle", "stopped", "ended", "failed", "connecting"}
 
@@ -248,8 +250,70 @@ class Reader:
                 raise ContextError("invalid_note_cache_id")
             result["notes"] = notes
             result["cache_id"] = cache_id
+        conversation = self.archive_assistant(session)
+        # Same rule as notes: a meeting nobody talked to the assistant about
+        # keeps its earlier snapshot bytes.
+        if conversation:
+            result["assistant"] = conversation
+            result["assistant_name"] = self.assistant_name()
         self._check_deadline()
         return result
+
+    @staticmethod
+    def assistant_name() -> str:
+        return assistant_name()
+
+    def archive_assistant(self, session: str) -> list[dict[str, Any]]:
+        """The meeting's assistant conversation as the user saw it, oldest first.
+
+        User messages are the user's own words; assistant messages are model
+        output. Overview generation is not part of the conversation.
+        """
+        _validate_session(session)
+        path = self.cache_root.parent / "Assistant/assistant.sqlite3"
+        if not path.exists() and not path.is_symlink():
+            return []
+        db = _validate_db_path(path)
+        uri = "file:" + quote(str(db), safe="/") + "?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+                conn.execute("PRAGMA query_only=ON")
+                conn.set_progress_handler(self._progress, 1000)
+                rows = conn.execute(
+                    "SELECT m.id,m.role,m.origin,m.status,m.text,m.created FROM message m "
+                    "JOIN task t ON t.id=m.task_id JOIN workspace w ON w.id=t.workspace_id "
+                    "WHERE w.session_id=? AND t.kind IN ('chat','work') "
+                    "ORDER BY m.created,m.rowid", (session,)).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise ContextError("assistant_history_unavailable") from exc
+        if len(rows) > MAX_ASSISTANT_MESSAGES:
+            raise ContextError("assistant_history_too_large")
+        zone = ZoneInfo("Asia/Shanghai")
+        messages = []
+        for row in rows:
+            self._check_deadline()
+            role, text = row["role"], row["text"]
+            if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip():
+                continue
+            # Unfinished or failed replies are not what the assistant said.
+            if role == "assistant" and row["status"] != "completed":
+                continue
+            created = row["created"]
+            if (not isinstance(row["id"], str) or len(row["id"]) > 300
+                    or type(created) not in (int, float) or not math.isfinite(created) or created <= 0
+                    or len(text) > MAX_ASSISTANT_MESSAGE_CHARS):
+                raise ContextError("invalid_assistant_message")
+            moment = datetime.fromtimestamp(created, zone)
+            messages.append({"id": row["id"], "role": role,
+                             "origin": row["origin"] if row["origin"] in ("user", "proactive", "say") else "user",
+                             "at": moment.isoformat(timespec="seconds"),
+                             "clock_text": moment.strftime("%H:%M:%S"), "text": text})
+        return messages
 
     def _archive_notes(self, session: str, metadata: dict[str, Any]) -> list[dict[str, Any]]:
         if self.database_schema == 1:

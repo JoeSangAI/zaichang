@@ -49,6 +49,11 @@ enum SessionNameOrigin:String {case manual,voiceprint,semantic,voiceCheck="voice
 struct SessionDisplayName {
     let value:String;let origin:SessionNameOrigin
     var visibleValue:String {value}
+    /// The voice check found the line does not sound like the name its voice
+    /// number carried: shown as 待确认, never a person.
+    var isDoubt:Bool {origin == .voiceCheck && value==MeetingVoiceCheck.doubtLabel}
+    /// A value fit to prefill a name field.
+    var editableValue:String {isDoubt ? "":value}
 }
 struct SessionAutoName:Codable,Equatable {
     let key:SessionSpeakerKey;let personID:String;let name:String;let archiveRevision:Int
@@ -104,14 +109,16 @@ struct SessionNames {
         voiceConfirmations.append(SessionVoiceConfirmation(id:UUID().uuidString,session:session,name:name,person:person,segmentIDs:ids,createdAt:ISO8601DateFormatter().string(from:Date())))
     }
     // A person named while still talking keeps talking under that name. Cover the
-    // turns since then, exactly what naming them now would confirm; the same
-    // record keeps undo and revocation whole. Learning still needs coherent audio.
+    // turns since then that the voice check heard as that person; the same
+    // record keeps undo and revocation whole. A voice number can move to a new
+    // speaker, so a merely inherited name is never learned (2026-12-01).
     mutating func extendSpeakerConfirmations(session:String)->Bool {
         var changed=false
         for (index,record) in voiceConfirmations.enumerated() where record.session==session {
             let keys=Set(record.segmentIDs.compactMap{key(segment:$0)})
             guard keys.count==1,let key=keys.first,speakerNames[key]==record.name else{continue}
-            let next=Array(Set(record.segmentIDs).union(segmentIDs(for:key).filter{name(segment:$0)==record.name})).sorted()
+            let heard=segmentIDs(for:key).filter{name(segment:$0)==record.name && (isPersonallyNamed(segment:$0) || voiceChecks[$0]==record.name)}
+            let next=Array(Set(record.segmentIDs).union(heard)).sorted()
             guard next.count>record.segmentIDs.count,next.count<=4096 else{continue}
             voiceConfirmations[index]=SessionVoiceConfirmation(id:record.id,session:record.session,name:record.name,person:record.person,segmentIDs:next,createdAt:record.createdAt)
             changed=true
@@ -127,6 +134,9 @@ struct SessionNames {
         attachConfirmation(segmentIDs:ids,name:name,person:person,learn:learn)
         return true
     }
+    /// The user named this line, or it was among the lines when they named
+    /// its voice. A name the line only inherited later is not a confirmation.
+    func isPersonallyNamed(segment:String)->Bool {sentenceNames[segment] != nil || correctedBindings.contains(segment)}
     var canUndo:Bool {!undoStack.isEmpty}
     var values:[String:String] {var result:[String:String]=[:];for id in Set(bindings.keys).union(sentenceNames.keys) {result[id]=name(segment:id)};return result}
     func canonical(_ key:SessionSpeakerKey)->SessionSpeakerKey {var current=key;for _ in 0..<128 {guard let next=aliases[current],next != current else{break};current=next};return current}

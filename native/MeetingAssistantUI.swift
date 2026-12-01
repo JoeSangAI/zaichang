@@ -157,7 +157,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     var quickVoiceUndoScope:(session:String,cache:String,generation:Int,revision:Int)?;var quickVoiceUndoPending=false
     var voiceprintService:VoiceprintRecommendationService?;var voiceprintCandidates:[SessionSpeakerKey:VoiceprintRecommendation]=[:];var voiceprintSuggestionArchive:VoiceprintArchive?;var voiceprintGeneration=0;var voiceprintStatus=""
     let savedVoiceRecognitionJob=SpeakerRefinementJob(timeout:120)
-    let voiceCheckJob=SpeakerRefinementJob(timeout:MeetingVoiceCheck.helperTimeout);var voiceCheckPending:DispatchWorkItem?;var voiceCheckRunning:String?
+    let voiceCheckJob=SpeakerRefinementJob(timeout:MeetingVoiceCheck.helperTimeout);var voiceCheckPending:DispatchWorkItem?;var voiceCheckRunning:String?;var lastLiveVoiceCheck=Date.distantPast
     var savedVoiceRecognitionExecutorOverride:((SavedVoiceRecognitionRequest,UUID,@escaping(UUID,Result<Data,Error>)->Void)->Void)?
     var workerInput:FileHandle?;var activeSession:String?;var identitySnapshot:[String:Any]?;var humanIdentityAuthorized=false;var identityBusy=false;var profileStore:ProfileArchiveStore?;var balanceState=BalanceSnapshotState();var balanceCredentials:BalanceCredentials?;var balancePermission=false;var lastWorkerManual:[String:String]=[:]
     var pausedTailStates:[String:String]=[:];var pausedTailRevision:Int?;var lastRecordingControlRevision = -1
@@ -1185,7 +1185,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
             }
             if let old=segments[id],old["revision"] as? Int != event["revision"] as? Int {candidateBySegment.removeValue(forKey:id)}
             spokenRowsCache.removeValue(forKey:id);timeline.put(event);sourceActivity.receive(event)
-            if event["final"] as? Bool==true {nonFinalTranscriptParents.remove(id)} else {nonFinalTranscriptParents.insert(id)}
+            if event["final"] as? Bool==true {nonFinalTranscriptParents.remove(id);noteLiveVoiceCheckActivity()} else {nonFinalTranscriptParents.insert(id)}
             if let track=event["track"] as? String {observedTranscriptTracks.insert(track)}
             if let track=event["source_id"] as? String,isTranscriptAudioTrack(track),track != "mic" {
                 let label=audioSourceLabel(event);if label != "电脑声音" {observedAppSources[track]=label;observedTranscriptApplications.insert(label)}
@@ -1822,7 +1822,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         let controller=NSViewController();controller.view=NSView(frame:NSRect(x:0,y:0,width:280,height:164))
         let known=naming.key(segment:id) != nil
         let title=label(known ? "修改发言人" : "这句话是谁说的？",size:13,weight:.medium);title.frame=NSRect(x:16,y:136,width:248,height:20);controller.view.addSubview(title)
-        let field=NSTextField(frame:NSRect(x:16,y:96,width:248,height:28));field.placeholderString="输入姓名";field.stringValue=naming.displayName(segment:id)?.value ?? "";controller.view.addSubview(field);inlineField=field
+        let field=NSTextField(frame:NSRect(x:16,y:96,width:248,height:28));field.placeholderString="输入姓名";field.stringValue=naming.displayName(segment:id)?.editableValue ?? "";controller.view.addSubview(field);inlineField=field
         let scope=FocusPopup(frame:NSRect(x:12,y:56,width:256,height:26));scope.addItems(withTitles:["修改本场姓名","只修改这句话"]);scope.item(at:0)?.isEnabled=known;scope.selectItem(at:known ? 0:1);inlineTargets=[:]
         for target in naming.choices(session:namingItem(id)?["session"] as? String ?? "") where target != naming.key(segment:id) {
             inlineTargets[scope.numberOfItems]=target
@@ -2171,7 +2171,11 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     @objc func paste(_ sender:Any?) {
         if let editor=window.firstResponder as? MeetingNoteEditor {editor.paste(sender);return}
         if mock,Bundle.main.object(forInfoDictionaryKey:"FakeClipboardInputEnabled") as? Bool != true {guard let editor=sheet.fieldEditor(false,for:key) as? NSTextView else {return};editor.insertText(fixtureBoard.string(forType:.string) ?? "fake",replacementRange:editor.selectedRange())}
-        else {NSApp.sendAction(#selector(NSText.paste(_:)),to:nil,from:sender)}
+        // ⌘V with no text field focused walks the responder chain back to this
+        // delegate; forwarding to nil again recursed until the stack overflowed.
+        else if let target=NSApp.target(forAction:#selector(NSText.paste(_:)),to:nil,from:sender) as AnyObject?,target !== self {
+            NSApp.sendAction(#selector(NSText.paste(_:)),to:target,from:sender)
+        }
     }
     @objc func validationScenario(_ item:NSMenuItem) {
         guard offlineQA else {return};timer?.invalidate()

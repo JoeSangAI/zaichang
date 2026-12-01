@@ -101,6 +101,8 @@ func meetingParticipantSummary(_ item:CachedMeeting,voiceArchive:VoiceprintArchi
             let speakerKey=SessionSpeakerKey(session:key.session,source:key.source,epoch:key.epoch,identity:key.identity)
             let canonical=names.canonical(speakerKey)
             let display=segment.flatMap{names.displayName(segment:$0)} ?? names.displayName(speaker:canonical)
+            // A line whose voice did not fit its voice number's name is nobody yet.
+            if display?.isDoubt==true {return}
             let spanVoice=display?.origin == .voiceprint && names.displayName(speaker:canonical)==nil
             let normalized=MeetingSummaryIdentity(session:canonical.session,source:canonical.source,epoch:canonical.epoch,identity:canonical.identity+(spanVoice ? ":recognized:"+(names.voiceSuggestion(for:canonical)?.personID ?? ""):""))
             let title:String
