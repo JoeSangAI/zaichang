@@ -74,6 +74,7 @@ extension Delegate {
                 let scope=cache+":"+digest+(live ? ":live":"")
                 if self.voiceCheckRunning==scope,job.busy || job.waiting {return}
                 self.voiceCheckRunning=scope
+                NSLog("zaichang-voice-check: start cache=%@ live=%d",cache,live ? 1:0)
                 job.startProcess(request:["folder":folder.path,"session":session,"live":live],executable:executable,
                                  arguments:["--voice-check",model.path],maximumInput:65536,maximumOutput:8*1024*1024) { [weak self] returned,result in
                     guard let self else{return}
@@ -97,11 +98,22 @@ extension Delegate {
                             failed(error as? SpeakerRefinementJobError == .timeout ? "超时":(error as? Failure)?.code ?? String(describing:error));return
                         }
                         guard let checked=try? MeetingVoiceCheck.validated(data,session:session,cacheID:cache) else{failed("结果无效");return}
-                        // Names changed while it ran: the newer request owns the next check.
+                        // Names changed while it ran: this result is for old names. Release
+                        // the slot (a stuck slot stopped every later live check, 2026-12-01)
+                        // and check again at once; cached windows make that quick.
                         guard let names=try? Data(contentsOf:folder.appendingPathComponent("session-names.json")),
                               let object=(try? JSONSerialization.jsonObject(with:names)) as? [String:Any],
-                              MeetingVoiceCheck.namesDigest(object)==checked.digest else{return}
+                              MeetingVoiceCheck.namesDigest(object)==checked.digest else{
+                            NSLog("zaichang-voice-check: names changed while checking cache=%@ live=%d",cache,live ? 1:0)
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self,job.isCurrent(returned),self.voiceCheckRunning==scope else{return}
+                                self.voiceCheckRunning=nil
+                                if live {self.lastLiveVoiceCheck=Date.distantPast;self.noteLiveVoiceCheckActivity()}
+                            }
+                            return
+                        }
                         do {try MeetingVoiceCheck.write(data,directory:folder)} catch {failed("无法保存");return}
+                        NSLog("zaichang-voice-check: saved cache=%@ live=%d lines=%ld",cache,live ? 1:0,checked.names.count)
                         DispatchQueue.main.async { [weak self] in
                             guard let self,job.isCurrent(returned),self.currentCacheID==cache,self.activeSession==session else{return}
                             if self.voiceCheckRunning==scope {self.voiceCheckRunning=nil}
