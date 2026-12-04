@@ -402,7 +402,9 @@ final class MicrophoneConversionBudget {
 }
 
 final class Microphone {
-    let engine = AVAudioEngine()
+    /// Replaced on every rebuild: after a route change AVAudioEngine can keep a
+    /// graph initialised for the previous device's format and refuse to start.
+    private(set) var engine = AVAudioEngine()
     let queue = DispatchQueue(label: "meeting.mic.convert",qos:.userInteractive)
     private let control = DispatchQueue(label:"meeting.mic.lifecycle",qos:.userInitiated)
     private var generation=UUID()
@@ -423,28 +425,43 @@ final class Microphone {
     var configurationObserver:NSObjectProtocol?
     private var devicePolicy=MicrophoneDevicePolicy()
     private var boundDevice:AudioObjectID=0
+    /// The recording's microphone mailbox while capture is wanted (nil after stop()).
+    private var mailbox:Mailbox?
+    private var rebuilds=0
     /// The bound device just produced real (non-zero) audio.
     func confirmSignal() {control.async{[self] in devicePolicy.confirmGood(boundDevice)}}
-    /// The bound device delivers only digital silence; true when a working
-    /// fallback exists and a restart will move to it.
-    enum SilentAction {case restarted,fallback,none}
-    /// Silent bound device: first restart it in place (it may still be waking
-    /// up); only after repeated silence reject it in favour of a working one.
+    /// What a stalled or silent microphone led to. `.failed` means the device is
+    /// still switching (or gone); the caller retries after a short grace period.
+    enum SilentAction {case restarted,fallback,failed}
+    /// No sound from the bound device. A device switch (AirPods connecting, a
+    /// headset chosen as input) changes the hardware format under the running
+    /// graph, so an in-place engine restart cannot recover it: rebuild the whole
+    /// capture chain on the current choice instead. Repeated silence on the same
+    /// device moves to the last working microphone when there is one; with none,
+    /// keep following the system default. Never give up while recording.
     func handleSilentDevice()->SilentAction {
         control.sync{
-            guard installed else{return .none}
-            if devicePolicy.retrySilent(boundDevice) {
-                engine.stop()
-                do {try engine.start();diagnosticLock.lock();restartAttempts+=1;diagnosticLock.unlock();return .restarted}
-                catch {return devicePolicy.reject(boundDevice,alive:audioDeviceIsAlive,builtIn:builtInInputDevice()) ? .fallback:.none}
-            }
-            return devicePolicy.reject(boundDevice,alive:audioDeviceIsAlive,builtIn:builtInInputDevice()) ? .fallback:.none
+            guard mailbox != nil else{return .failed}
+            var action=SilentAction.restarted
+            if !devicePolicy.retrySilent(boundDevice),
+               devicePolicy.reject(boundDevice,alive:audioDeviceIsAlive,builtIn:builtInInputDevice()) {action = .fallback}
+            do {try rebuildOnControl();return action}
+            catch {return .failed}
         }
+    }
+    /// Name of the device now recording, for diagnostics.
+    func boundDeviceName()->String {diagnosticLock.lock();defer{diagnosticLock.unlock()};return deviceInfo["name"] as? String ?? ""}
+    private func rebuildOnControl() throws {
+        guard let box=mailbox,captureAdmissionOpen() else{throw Failure(code:"microphone_rebuild_not_admitted")}
+        teardownOnControl()
+        engine=AVAudioEngine()
+        try startOnControl(box)
+        diagnosticLock.lock();rebuilds+=1;diagnosticLock.unlock()
     }
     func diagnostics()->[String:Any] {
         diagnosticLock.lock();defer{diagnosticLock.unlock()}
         let pressure=backpressurePause.snapshot()
-        return ["input_device":deviceInfo,"configuration_notifications":configurationNotifications,"engine_restarts":restartAttempts,"input_callback_count":inputCallbacks,
+        return ["input_device":deviceInfo,"configuration_notifications":configurationNotifications,"engine_restarts":restartAttempts,"capture_rebuilds":rebuilds,"input_callback_count":inputCallbacks,
                 "input_samples":inputSamples,"input_nonzero_samples":inputNonzero,
                 "input_peak":inputPeak,"input_rms":inputRMS,"input_channels":lastChannels,"copied_input_channels":copiedChannels,"selected_input_channel":selectedChannel,"channel_policy":"live_channel_without_phase_cancellation",
                 "conversion_backpressure_dropped_seconds":pressure.intervalDroppedSeconds,
@@ -453,6 +470,7 @@ final class Microphone {
     func start(_ box: Mailbox) throws {try control.sync {try startOnControl(box)}}
     private func startOnControl(_ box:Mailbox) throws {
         try requireMicrophoneStartAvailable(installed:installed)
+        mailbox=box
         generation=UUID();let activeGeneration=generation
         backpressurePause.resetForResume()
         diagnosticLock.lock();restartAttempts=0;configurationNotifications=0;admittedFrames=0;lastAdmittedTimestamp=0;diagnosticLock.unlock()
@@ -546,6 +564,9 @@ final class Microphone {
                 do {try self.reconcileCurrentConfiguration?()}
                 catch {
                     let code=(error as? Failure)?.code ?? "microphone_engine_restart_failed"
+                    // Device or format moved: rebuild on the current device in place.
+                    // If it is still switching, the silent-microphone watch retries.
+                    if (try? self.rebuildOnControl()) != nil {return}
                     if self.recoverableFaultHandler?(code)==true {return}
                     box.fail(code)
                 }
@@ -565,7 +586,8 @@ final class Microphone {
     func frameEvidence()->(count:Int,hostTime:Double) {
         diagnosticLock.lock();defer{diagnosticLock.unlock()};return(admittedFrames,lastAdmittedTimestamp)
     }
-    func stop() { control.sync {generation=UUID();reconcileCurrentConfiguration=nil;if let observer=configurationObserver {NotificationCenter.default.removeObserver(observer);configurationObserver=nil};engine.stop();if installed {engine.inputNode.removeTap(onBus:0);installed=false}};queue.sync {} }
+    private func teardownOnControl() {generation=UUID();reconcileCurrentConfiguration=nil;if let observer=configurationObserver {NotificationCenter.default.removeObserver(observer);configurationObserver=nil};engine.stop();if installed {engine.inputNode.removeTap(onBus:0);installed=false}}
+    func stop() { control.sync {teardownOnControl();mailbox=nil};queue.sync {} }
 
 }
 

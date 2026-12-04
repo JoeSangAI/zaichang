@@ -112,6 +112,7 @@ struct TranscriptExportSnapshot {
             if let name=names.displayName(speaker:key) {return name.visibleValue}
             return names.displayLabel(speaker:key)
         }
+        if let account=companionSpeakerLabel(item) {return account}
         let speaker=item["speaker"] as? [String:Any] ?? [:]
         return speaker["basis"] as? String=="multiple" && speaker["reason"] as? String=="overlap" ? "多人重叠":"待确认"
     }

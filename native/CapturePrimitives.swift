@@ -158,6 +158,15 @@ func appendCaptureClockChecks() throws {
     let item=CachedMeeting(id:UUID().uuidString,directory:archived,date:Date(),writtenBytes:0,pendingBytes:0,occupiedBytes:0,tracks:[],audioCleaned:false,warning:false,retiredBytes:0)
     let projected=try item.events()
     precondition(projected.first?["text"] as? String=="旧归档原文")
+    // Companion lines join in time order as text only, labelled by account, never as a voice.
+    let rows=[["id":"b","text":"后面的话","start":20.0,"end":22.0,"account":"甲账号","origin":"腾讯会议录制"],
+              ["id":"a","text":"开头的话","start":1.0,"end":2.0,"account":"乙账号"],
+              ["id":"bad","text":"","start":3.0,"end":4.0]]
+    try Data(rows.map{try! JSONSerialization.data(withJSONObject:$0)+Data([10])}.joined()).write(to:archived.appendingPathComponent("companion-transcript.jsonl"))
+    let merged=try item.events()
+    precondition(merged.count==3 && merged[0]["text"] as? String=="旧归档原文" && merged[1]["text"] as? String=="开头的话" && merged[2]["text"] as? String=="后面的话")
+    precondition((merged[2]["quality_flags"] as? [String])==["archive_text_only","companion_transcript"] && merged[2]["application_name"] as? String=="腾讯会议录制")
+    precondition(companionSpeakerLabel(merged[2])=="甲账号（会议账号）" && companionSpeakerLabel(merged[0])==nil)
 }
 // Bounded PCM mailbox. Overflow stops the trial rather than silently losing audio.
 /// One input switched off by hand during a recording. Its PCM becomes digital

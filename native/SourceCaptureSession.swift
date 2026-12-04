@@ -1461,18 +1461,14 @@ func runSourceCaptureSession(config: Config) async throws {
             switch silentMicrophone.observe(paused:paused || CaptureSourceMute.shared.isMuted(.microphone),now:now,signal:rawBox.signalMetrics(now:now)) {
             case .heard: microphone.confirmSignal()
             case .silent:
-                // The followed device (often a just-connected headset) gives no
-                // sound. Reject it and reuse the device-change pause/auto-resume
-                // so recording continues on the last microphone that worked.
-                switch microphone.handleSilentDevice() {
-                case .restarted:
-                    emit(["type":"diagnostic","session":config.session,"code":"microphone_silent_restart"])
-                    silentMicrophone.rearm(now:now)
-                case .fallback:
-                    emit(["type":"diagnostic","session":config.session,"code":"microphone_silent_fallback"])
-                    routeChangePause.request(reason:"input_device_changed")
-                case .none: break
-                }
+                // No sound from the followed device: a headset just connected or
+                // chosen as input, or a device that gives only zeros. Rebuild the
+                // microphone in place on the current (or last working) device and
+                // keep retrying every few seconds until sound returns.
+                let outcome=microphone.handleSilentDevice()
+                let code=outcome == .restarted ? "microphone_rebuilt":(outcome == .fallback ? "microphone_silent_fallback":"microphone_rebuild_failed")
+                emit(["type":"diagnostic","session":config.session,"code":code,"device":microphone.boundDeviceName()])
+                silentMicrophone.rearm(now:now)
             case .none: break
             }
             if !paused && now-lastLevelEmission>=0.1 {

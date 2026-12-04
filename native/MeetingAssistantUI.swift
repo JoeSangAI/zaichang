@@ -1336,6 +1336,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
             return naming.displayLabel(speaker:key)
         }
         if let title=SpeakerReviewIndex.simultaneousTitle(item:item,session:activeSession ?? "",names:naming) {return title}
+        if let account=companionSpeakerLabel(item) {return account}
         let speaker=item["speaker"] as? [String:Any] ?? [:]
         return speaker["basis"] as? String=="multiple" && speaker["reason"] as? String=="overlap" ? "多人重叠":"待确认"
     }

@@ -54,19 +54,55 @@ struct CachedMeeting {
             projected=MeetingCoarseRefinement.loadApply(events:refined,directory:directory,session:session,cacheID:id,transcriptHashes:sourceHashes)
         } else {projected=refined}
         let metadata=try self.metadata()
+        let withCompanion=projected+companionTranscriptEvents(session:metadata["session"] as? String ?? projected.first?["session"] as? String)
+        let ordered=withCompanion.count==projected.count ? projected:withCompanion.sorted{($0["start"] as? Double ?? 0)<($1["start"] as? Double ?? 0)}
         guard metadata["archive_only_before_append"] as? Bool==true,
               let session=metadata["session"] as? String,
               let archive=try? String(contentsOf:directory.appendingPathComponent("archived-preappend.txt"),encoding:.utf8),
-              !archive.isEmpty else{return projected}
+              !archive.isEmpty else{return ordered}
         // Capture IDs begin with a UUID. This reserved prefix keeps the saved
         // text before new time-zero speech without inventing its old duration.
         let prelude:[String:Any]=["type":"segment","session":session,"segment_id":"!archive-prelude-"+id,
             "source_id":"mic","track":"mic","epoch":"archive-text-only","start":0.0,"end":0.001,
             "revision":1,"final":true,"end_time_known":true,"text":archive,
             "quality_flags":["archive_text_only"],"speaker":["basis":"unknown","reason":"archive_text_only"]]
-        return [prelude]+projected
+        return [prelude]+ordered
+    }
+    /// Text the meeting's own app recorded where 在场 heard nothing (before 在场
+    /// started, or while a microphone was lost), merged in by a cross-check
+    /// against that app's transcript. Text only: no audio, never learned as a
+    /// voice, never refined; each line keeps the account that spoke it.
+    func companionTranscriptEvents(session:String?)->[[String:Any]] {
+        let file=directory.appendingPathComponent("companion-transcript.jsonl")
+        guard let session,let attrs=try? file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]),
+              attrs.isRegularFile==true,attrs.isSymbolicLink != true,(attrs.fileSize ?? Int.max)<=8*1024*1024,
+              let data=try? Data(contentsOf:file) else{return []}
+        var result:[[String:Any]]=[]
+        for line in data.split(separator:10) {
+            guard let row=(try? JSONSerialization.jsonObject(with:Data(line))) as? [String:Any],
+                  let id=row["id"] as? String,!id.isEmpty,id.count<=160,
+                  let text=row["text"] as? String,!text.isEmpty,text.utf8.count<=64*1024,
+                  let start=row["start"] as? Double,let end=row["end"] as? Double,start.isFinite,end.isFinite,start>=0,end>start,end<=86400 else{continue}
+            let account=(row["account"] as? String ?? "").prefix(80)
+            let origin=(row["origin"] as? String ?? "外部会议录制").prefix(40)
+            result.append(["type":"segment","session":session,"segment_id":"!companion-"+id,
+                "source_id":"mic","track":"mic","epoch":"companion-text-only","application_name":String(origin),
+                "start":start,"end":end,"revision":1,"final":true,"end_time_known":true,"text":text,
+                "quality_flags":["archive_text_only","companion_transcript"],
+                "companion_account":String(account),
+                "speaker":["basis":"unknown","reason":"companion_text_only","label":account.isEmpty ? "说话人未知":String(account)]])
+            if result.count>=20_000 {break}
+        }
+        return result
     }
     func metadata()throws->[String:Any] {let file=directory.appendingPathComponent("meeting.json");guard FileManager.default.fileExists(atPath:file.path) else{return [:]};guard let value=try JSONSerialization.jsonObject(with:Data(contentsOf:file)) as? [String:Any] else{throw Failure(code:"cache_manifest_invalid")};return value}
+}
+/// A companion line is labelled with the meeting app's account that spoke it, not a
+/// voice: one account can be several people in one room.
+func companionSpeakerLabel(_ item:[String:Any])->String? {
+    guard let speaker=item["speaker"] as? [String:Any],speaker["reason"] as? String=="companion_text_only",
+          let account=speaker["label"] as? String,!account.isEmpty,account != "说话人未知" else{return nil}
+    return account+"（会议账号）"
 }
 func offlineQACacheRoot()->URL {
     if Bundle.main.object(forInfoDictionaryKey:"DevelopmentWorkspace") as? Bool==true {
