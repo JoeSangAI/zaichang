@@ -868,7 +868,7 @@ actor Lane {
     let socketFactory:()->ASRSocket
     var task: String
     let speakerEpoch:String
-    var taskAttemptedBytes=0;var replayBase=0;var finalCursor=0;var sentenceCursor=0;var quietCursor=0;var retryCount=0;var partialIDs=Set<String>();var transportFailed=false
+    var taskAttemptedBytes=0;var replayBase=0;var finalCursor=0;var sentenceCursor=0;var quietCursor=0;var quietRun=0;var retryCount=0;var partialIDs=Set<String>();var transportFailed=false
     let decoder = Decoder()
     let track: String; let config: Config
     var speakerPipeline:SpeakerPipeline?
@@ -933,7 +933,7 @@ actor Lane {
         let output: [String: Any] = ["header": ["action": action, "task_id": task, "streaming": "duplex"], "payload": payload]
         return String(data: try JSONSerialization.data(withJSONObject: output), encoding: .utf8)!
     }
-    func reconnect(at cursor:Int) async {
+    func reconnect(at cursor:Int,counted:Bool=true) async {
         while ((captureUploadPaused != 0 || uploadPaused) && interrupted == 0 && !stopped) { try? await Task.sleep(nanoseconds:10_000_000) }
         guard !stopped,interrupted<2,captureUploadPaused==0,!uploadPaused else{return}
         emit(["type":"usage_local","track":track,"task_id":task,"sent_audio_seconds":Double(taskAttemptedBytes)/32000])
@@ -941,7 +941,7 @@ actor Lane {
         if let pipeline=speakerPipeline {await pipeline.discard(partialIDs)}
         publish(["type":"asr_replay","track":track,"discard_segment_ids":Array(partialIDs),"resume_sample":cursor/2])
         partialIDs=[];taskAttemptedBytes=0;task=UUID().uuidString;replayBase=cursor;origin=nil;closing=false;finished=false;ready=false;transportFailed=false;transportError=nil;providerCounter=0
-        retryCount+=1
+        if counted {retryCount+=1}
         var request=URLRequest(url:URL(string:"wss://dashscope.aliyuncs.com/api-ws/v1/inference/")!)
         request.setValue("Bearer "+config.key,forHTTPHeaderField:"Authorization");ws=socketFactory()
     }
@@ -952,10 +952,15 @@ actor Lane {
     // beginning on every reconnect.
     func confirmedCursor()->Int {max(finalCursor,sentenceCursor,quietCursor)}
     private func noteSent(_ frame:Data,end:Int) {
-        guard end-frame.count<=confirmedCursor(),end>quietCursor,partialIDs.isEmpty else{return}
-        let silent=frame.withUnsafeBytes{raw->Bool in for sample in raw.bindMemory(to:Int16.self) where sample>2 || sample < -2 {return false};return true}
-        if silent {quietCursor=end}
+        guard end-frame.count<=confirmedCursor(),end>quietCursor,partialIDs.isEmpty,Lane.digitalSilence(frame) else{quietRun=0;return}
+        quietCursor=end;quietRun+=frame.count
     }
+    static func digitalSilence(_ frame:Data)->Bool {frame.withUnsafeBytes{raw->Bool in for sample in raw.bindMemory(to:Int16.self) where sample>2 || sample < -2 {return false};return true}}
+    // A track that has been digital silence for ten seconds, with everything
+    // before it heard, has nothing for the provider: the caller closes the task
+    // and opens a new one when sound returns, instead of paying to send silence.
+    func shouldPark(_ frame:Data,start:Int)->Bool {quietRun>=320000 && partialIDs.isEmpty && start<=confirmedCursor() && Lane.digitalSilence(frame)}
+    func skipped(to cursor:Int){quietCursor=max(quietCursor,cursor);quietRun=0}
     func didFinish()->Bool {finished}
     func transportFailure(_ code:String="asr_transport_error"){transportFailed=true;transportError=code;ready=false;ws.cancel(with:.goingAway,reason:nil)}
     func transportFailureCode()->String? {transportFailed ? (transportError ?? "asr_transport_error"):nil}
@@ -1212,6 +1217,7 @@ func runJournalASRLoop(lane:Lane,box:Mailbox,store:RecordingJournal,track:String
             var catchingUp=(store.bytes()-box.readCursor)>3200
             emit(["type":catchingUp ? "asr_catching_up":"asr_resumed","track":track,"backlog_audio_seconds":Double(max(0,store.bytes()-box.readCursor))/32000])
             receiver=Task {do {try await lane.receive(sessionStart:origin)}catch{await lane.transportFailure((error as? Failure)?.code ?? "asr_transport_error")}}
+            var parked=false
             while !Task.isCancelled && interrupted<2 && captureUploadPaused==0 {
                 if let code=store.processingFault() {
                     reportProcessingFailure(code)
@@ -1220,11 +1226,29 @@ func runJournalASRLoop(lane:Lane,box:Mailbox,store:RecordingJournal,track:String
                 }
                 if let code=await lane.transportFailureCode(){throw Failure(code:code)}
                 if let (packet,stamp)=try box.takePacket(now:ProcessInfo.processInfo.systemUptime,flush:box.isSealed() || capturePaused != 0 || captureFinishing != 0) {
+                    if await lane.shouldPark(packet,start:box.readCursor-packet.count) {
+                        try await finishCurrentTask()
+                        await closeSocket(receiver)
+                        var resume:Int?=nil
+                        while resume==nil && !Task.isCancelled && interrupted<2 && captureUploadPaused==0 {
+                            if let (next,_)=try box.takePacket(now:ProcessInfo.processInfo.systemUptime,flush:true) {
+                                // Half a second of lead-in so the first word after the silence is whole.
+                                if !Lane.digitalSilence(next) {resume=max(store.committed("asr"),box.readCursor-next.count-16000)}
+                                else if (box.readCursor-store.committed("asr"))>=320000 {try box.checkpoint("asr")}
+                            }else if box.isSealed() || capturePaused != 0 || captureFinishing != 0 {break}
+                            else{try await Task.sleep(nanoseconds:20_000_000)}
+                        }
+                        if let resume=resume {try box.rewind(resume)}else{try box.checkpoint("asr")}
+                        await lane.skipped(to:box.readCursor)
+                        await lane.reconnect(at:box.readCursor,counted:false)
+                        parked=true;break
+                    }
                     try await lane.send(packet,captureAt:stamp,sessionStart:origin,end:box.readCursor)
                     if catchingUp && store.bytes()-box.readCursor<=3200 {catchingUp=false;emit(["type":"asr_resumed","track":track])}
                 }else if box.isSealed() || capturePaused != 0 {break}else{try await Task.sleep(nanoseconds:5_000_000)}
             }
             if captureUploadPaused != 0 {await closeSocket(receiver);return}
+            if parked {continue}
             if box.isSealed() {
                 try await finishCurrentTask()
                 let laneReady=await lane.isReady()
@@ -1385,8 +1409,24 @@ func journalTransportFixture(root:URL,fixture:URL) async throws->[String:Any] {
     precondition(quietSockets.count==2 && quietSockets[0].failed && quietSockets[0].sentBytes()+quietSockets[1].sentBytes()==input.count)
     precondition(quietMetrics["automatic_asr_retries"] as? Int==1 && (quietMetrics["attempted_audio_seconds"] as! Double)<5.2)
     try FileManager.default.removeItem(at:quietFolder)
+    // Eleven seconds of digital silence, then two seconds of sound: the task is
+    // closed after ten seconds, the rest of the silence is not sent, and the
+    // sound goes to a new task with its place in the meeting kept.
+    let parkFolder=root.appendingPathComponent(UUID().uuidString);let parkStore=try RecordingJournal(directory:parkFolder,track:"mic",freeSpace:{1_000_000_000});let parkBox=Mailbox(journal:parkStore)
+    var tone=Data(count:3200);tone.withUnsafeMutableBytes{raw in let samples=raw.bindMemory(to:Int16.self);for index in 0..<samples.count {samples[index]=index%2==0 ? 4000:-4000}}
+    for index in 0..<130 {parkBox.put(index<110 ? Data(count:3200):tone,at:start+Double(index)/10)}
+    parkBox.seal();parkStore.wait()
+    var parkSockets:[FixtureSocket]=[]
+    let parkLane=Lane(track:"mic",config:Config(session:"offline-protocol",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:20,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil),socketFactory:{let socket=FixtureSocket(fail:false,quiet:parkSockets.isEmpty);parkSockets.append(socket);return socket});await parkLane.attachJournal(parkStore)
+    await runJournalASR(lane:parkLane,box:parkBox,store:parkStore,track:"mic",origin:start,onCacheFailure:{_ in preconditionFailure()})
+    await parkLane.stop();parkStore.wait();let parkMetrics=await parkLane.metrics()
+    precondition(parkSockets.count==2 && parkSockets[0].sentBytes()==320000 && parkSockets[1].sentBytes()==80000 && parkMetrics["automatic_asr_retries"] as? Int==0)
+    let parkLog=try String(contentsOf:parkFolder.appendingPathComponent("mic-transcript.jsonl"),encoding:.utf8).split(separator:"\n").map{try JSONSerialization.jsonObject(with:Data($0.utf8)) as! [String:Any]}
+    let parkFinals=parkLog.filter{$0["type"] as? String=="segment" && $0["final"] as? Bool==true}
+    precondition(parkFinals.count==3 && parkFinals.allSatisfy{($0["start"] as? Double ?? 0)>=10.4} && parkStore.committed("asr")==416000)
+    try FileManager.default.removeItem(at:parkFolder)
     let remaining=try FileManager.default.contentsOfDirectory(atPath:folder.path);precondition(!remaining.contains{$0.hasSuffix(".pcm")})
-    return ["type":"journal_transport_fixture","passed":7,"silence_not_resent":true,"network":false,"capture":false,"cloud_asr":false,"protocol_mock":true,"same_production_lane_and_retry_loop":true,"recovery_verified":true,"tail_confirmed":true,"metrics":metrics]
+    return ["type":"journal_transport_fixture","passed":8,"silence_not_resent":true,"silence_not_uploaded":true,"network":false,"capture":false,"cloud_asr":false,"protocol_mock":true,"same_production_lane_and_retry_loop":true,"recovery_verified":true,"tail_confirmed":true,"metrics":metrics]
 }
 func resumeCachedMeeting(config:Config,id:String,base:URL=meetingCacheRoot(),factory:(()->ASRSocket)?=nil,retryLimit:Int=16,retryDelay:Double=1) async throws {
     guard UUID(uuidString:id) != nil else{throw Failure(code:"cache_scope_invalid")}
