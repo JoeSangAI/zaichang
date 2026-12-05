@@ -557,13 +557,35 @@ extension Delegate {
             guard self.historyReader?.notesController?.flushForClosing() != false else { return }
             let reader=Delegate();reader.previewRenderOnly=true;reader.isHistoryReader=true;reader.workspaceOwner=self;reader.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification));reader.recoveryRootOverride=self.recoveryBase();try reader.applyRecovery(item,payload:payload)
             reader.meetingTitle=item.displayTitle;reader.updateUI();let ownWindow=reader.window;reader.window=self.window
-            self.historyReader?.agentController?.suspend();self.historyReader?.confirmationController?.cancelQuickInteraction();self.historyReader?.savedVoiceRecognitionJob.cancel();self.historyReader?.voiceCheckJob.cancel();self.historyReader?.detachSavedCoarseRefinement();self.historyReader?.currentDocument.removeFromSuperview();self.historyReader=reader;self.historyReaderShell=ownWindow;self.currentDocument.isHidden=true
+            self.historyReader?.agentController?.suspend();self.historyReader?.confirmationController?.cancelQuickInteraction();self.historyReader?.savedVoiceRecognitionJob.cancel();self.historyReader?.voiceCheckJob.cancel();self.historyReader?.detachSavedCoarseRefinement();self.historyReader?.currentDocument.removeFromSuperview();self.retireHistoryReader(replacement:reader);self.historyReader=reader;self.historyReaderShell=ownWindow;self.currentDocument.isHidden=true
             reader.currentDocument.removeFromSuperview();self.documentHost.addSubview(reader.currentDocument);self.pin(reader.currentDocument,to:self.documentHost);self.documentHost.layoutSubtreeIfNeeded();reader.resizeTranscript();reader.renderText();reader.agentController?.layout();self.updateWorkspacePresentation();self.renderLibraryList();self.installMenus()
             DispatchQueue.main.async{[weak self] in self?.revealLibraryQuery()}
         }catch{self.libraryStatus.stringValue="无法打开会议，请重试"}}
         }
     }
-    @objc func returnToCurrent(){guard historyReader?.notesController?.flushForClosing() != false else {return};pendingLibraryOpen=nil;libraryOpenJob.cancel();historyReader?.agentController?.suspend();historyReader?.confirmationController?.cancelQuickInteraction();historyReader?.savedVoiceRecognitionJob.cancel();historyReader?.voiceCheckJob.cancel();historyReader?.detachSavedCoarseRefinement();historyReader?.currentDocument.removeFromSuperview();historyReader=nil;historyReaderShell=nil;currentDocument?.isHidden=false;resizeTranscript();updateWorkspacePresentation();if libraryTable != nil {renderLibraryList()}}
+    /// A saved meeting left while its transcript was still being rebuilt keeps saying "updating" to every reader of the
+    /// shared context, because only the view on a meeting publishes its state. The view is kept until the rebuild is done
+    /// and has said so; one that never finishes is dropped and the meeting stays "updating", as before.
+    func retireHistoryReader(replacement:Delegate?) {
+        guard let reader=historyReader,let session=reader.activeSession,reader.fullTranscriptRefreshPending || reader.fullRefreshBuildInFlight else{return}
+        retiringReaders.removeAll{$0.reader.activeSession==session}
+        // The same meeting opened again, or resumed as the current one, has a newer view that speaks for it.
+        guard replacement?.activeSession != session,activeSession != session else{return}
+        retiringReaders.append((reader,historyReaderShell,Date().addingTimeInterval(120)))
+        reader.scheduleTranscriptRender();DispatchQueue.main.async{[weak self] in self?.settleRetiringReaders()}
+    }
+    func settleRetiringReaders() {
+        retiringReaders.removeAll{entry in
+            let reader=entry.reader
+            if (historyReader !== reader && reader.activeSession==historyReader?.activeSession) || reader.activeSession==activeSession {return true}
+            if !reader.fullTranscriptRefreshPending && !reader.fullRefreshBuildInFlight {reader.updateMeetingContext();return true}
+            return Date()>entry.deadline
+        }
+        guard !retiringReaders.isEmpty else{return}
+        for entry in retiringReaders where !entry.reader.fullRefreshBuildInFlight {entry.reader.scheduleTranscriptRender()}
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.2){[weak self] in self?.settleRetiringReaders()}
+    }
+    @objc func returnToCurrent(){guard historyReader?.notesController?.flushForClosing() != false else {return};pendingLibraryOpen=nil;libraryOpenJob.cancel();historyReader?.agentController?.suspend();historyReader?.confirmationController?.cancelQuickInteraction();historyReader?.savedVoiceRecognitionJob.cancel();historyReader?.voiceCheckJob.cancel();historyReader?.detachSavedCoarseRefinement();historyReader?.currentDocument.removeFromSuperview();retireHistoryReader(replacement:nil);historyReader=nil;historyReaderShell=nil;currentDocument?.isHidden=false;resizeTranscript();updateWorkspacePresentation();if libraryTable != nil {renderLibraryList()}}
     @objc func resumeViewedMeeting(){
         guard !meetingDeletionBusy,!newMeetingRequested,let id=displayedDocument.currentCacheID else{
             NSLog("zaichang-append: click ignored deletion=%d newRequested=%d hasCache=%d",meetingDeletionBusy ? 1:0,newMeetingRequested ? 1:0,displayedDocument.currentCacheID==nil ? 0:1)

@@ -220,6 +220,35 @@ import SQLite3
     let bulkMS=(ProcessInfo.processInfo.systemUptime-bulkStart)*1000
     try check(pauseMS != nil && pauseMS!<500,"pause_runs_during_scheduled_bulk_projection")
     try check(bulkMS<30000,"scheduled_bulk_projection_does_not_idle_between_batches")
+    // A saved meeting left while its transcript is still being rebuilt is finished behind the scenes, then stops saying "updating".
+    let host=Delegate();host.previewRenderOnly=true
+    host.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
+    let leftPublisher=MeetingContextPublisher(directory:folder.appendingPathComponent("left"));host.contextPublisher=leftPublisher
+    let left=Delegate();left.previewRenderOnly=true;left.isHistoryReader=true;left.workspaceOwner=host
+    left.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
+    left.receive(["type":"started","session":"left-meeting","cache_id":UUID().uuidString])
+    left.deferPresentation=true
+    for index in 0..<1200 {var item=event("left-\(index)","这是第\(index)段合成讨论。",Double(index*4));item["session"]="left-meeting";left.receive(item)}
+    left.markAllTranscriptParentsDirty();left.deferPresentation=false;left.updateMeetingContext();leftPublisher.flushForChecks()
+    let leftFile=folder.appendingPathComponent("left/context.sqlite")
+    func leftUpdating()throws->Bool? {
+        var db:OpaquePointer?,statement:OpaquePointer?
+        guard sqlite3_open_v2(leftFile.path,&db,SQLITE_OPEN_READONLY,nil)==SQLITE_OK else{throw Failure(code:"fixture_context_open")}
+        defer{sqlite3_finalize(statement);sqlite3_close(db)}
+        guard sqlite3_prepare_v2(db,"SELECT metadata FROM meetings WHERE session='left-meeting'",-1,&statement,nil)==SQLITE_OK,sqlite3_step(statement)==SQLITE_ROW,
+              let text=sqlite3_column_text(statement,0) else{return nil}
+        return (try JSONSerialization.jsonObject(with:Data(String(cString:text).utf8)) as? [String:Any])?["projection_updating"] as? Bool
+    }
+    try check(left.fullTranscriptRefreshPending && (try leftUpdating())==true,"saved_meeting_mid_rebuild_says_updating")
+    host.historyReader=left;host.retireHistoryReader(replacement:nil);host.historyReader=nil
+    try check(host.retiringReaders.count==1,"saved_meeting_left_mid_rebuild_is_kept")
+    let leftStart=ProcessInfo.processInfo.systemUptime
+    while !host.retiringReaders.isEmpty {
+        if ProcessInfo.processInfo.systemUptime-leftStart>30 {throw Failure(code:"left_meeting_rebuild_deadline")}
+        try await Task.sleep(nanoseconds:2_000_000)
+    }
+    leftPublisher.flushForChecks()
+    try check((try leftUpdating())==false,"saved_meeting_left_mid_rebuild_finishes_and_releases_reader")
     let evidence:[String:Any]=["type":"meeting_context_checks","passed":checks.count,"checks":checks,"enqueue_under_db_lock_ms":enqueueMS,"cold_cli_ms":readerMS,"bulk_parent_count":bulkRows,"bulk_rebuild_ms":bulkMS,"pause_during_bulk_ms":pauseMS!,"database":file.path,"capture":false,"cloud":false,"keychain":false]
     try JSONSerialization.data(withJSONObject:evidence,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("checks.json"),options:.atomic)
     return evidence
