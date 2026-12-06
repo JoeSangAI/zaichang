@@ -69,6 +69,7 @@ def assistant_name():
     return name
 
 
+MAX_READ_ONLY_MCP_SERVERS = 4
 LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '::1')
 
 
@@ -153,6 +154,24 @@ def connectors():
         result['ontology'] = {'url': url}
         if snapshot := path_value(ontology.get('snapshot')):
             result['ontology']['snapshot'] = snapshot
+    servers = value.get('read_only_mcp_servers')
+    if isinstance(servers, dict):
+        # The owner's own read-only lookups (names, projects...), offered to the Claude assistant's every lane.
+        # The owner vouches that they only read; each runs as a local stdio command, without a shell.
+        chosen = {}
+        for name, server in servers.items():
+            if len(chosen) >= MAX_READ_ONLY_MCP_SERVERS:
+                break
+            if not (isinstance(name, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,31}', name) and name != 'zaichang'
+                    and isinstance(server, dict) and (command := path_value(server.get('command')))):
+                continue
+            args = server.get('args', [])
+            if not (isinstance(args, list) and len(args) <= 16 and all(
+                    isinstance(a, str) and len(a) <= 1024 and not any(ord(c) < 32 for c in a) for a in args)):
+                continue
+            chosen[name] = {'command': command, 'args': [str(Path(a).expanduser()) if a.startswith('~/') else a for a in args]}
+        if chosen:
+            result['read_only_mcp_servers'] = chosen
     bridge = value.get('agent_bridge')
     if isinstance(bridge, dict) and isinstance(bridge.get('tunnel_id'), str) and bridge['tunnel_id'].strip():
         key_file, server = path_value(bridge.get('key_file')), path_value(bridge.get('mcp_server'))

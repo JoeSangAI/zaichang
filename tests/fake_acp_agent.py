@@ -1,7 +1,7 @@
 """A stand-in for the Claude Code ACP adapter in tests: no model, no network, no login.
 
 It starts the MCP servers a session names (the real claude_tools_mcp.py), as Claude Code does, and acts on
-the prompt text: "CALL <tool> <json>" calls one tool and says the answer; "WAIT" holds the turn until
+the prompt text: "CALL [server:]<tool> <json>" calls one tool and says the answer; "WAIT" holds the turn until
 session/cancel; "PERMIT <tool> <path>" asks the client's permission and says the outcome; anything else is
 echoed. Every session/new is appended to $FAKE_ACP_LOG so tests can read what the client asked for.
 """
@@ -77,11 +77,13 @@ async def prompt(ident, params):
     update(session, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "private"}})
     if text.startswith("CALL "):
         _, tool, arguments = text.split(" ", 2)
+        server, _, tool = tool.rpartition(":")  # "server:tool" reaches another server the session named
+        server = server or "zaichang"
         say(session, "before the tool. ")
         call_id = f"call-{tool}"
         update(session, {"sessionUpdate": "tool_call", "toolCallId": call_id, "title": tool,
-                         "_meta": {"claudeCode": {"toolName": f"mcp__zaichang__{tool}"}}})
-        result = await sessions[session]["zaichang"].call("tools/call", {"name": tool, "arguments": json.loads(arguments)})
+                         "_meta": {"claudeCode": {"toolName": f"mcp__{server}__{tool}"}}})
+        result = await sessions[session][server].call("tools/call", {"name": tool, "arguments": json.loads(arguments)})
         say(session, "tool said " + json.dumps(result, ensure_ascii=False))
     elif text.startswith("WAIT"):
         say(session, "waiting")

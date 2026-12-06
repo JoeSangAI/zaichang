@@ -14,6 +14,7 @@ from claude_runtime import READ_TOOLS, ClaudeAcpRuntime, claude_cli
 from codex_runtime import RuntimeErrorCode
 
 FAKE = str(Path(__file__).resolve().parent / "fake_acp_agent.py")
+LOOKUP = {"command": sys.executable, "args": ["-I", str(Path(__file__).resolve().parent / "fake_lookup_mcp.py")]}
 TOOL = {"name": "say", "description": "speak", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}},
         "required": ["text"], "additionalProperties": False}}
 
@@ -116,6 +117,34 @@ class RuntimeContract(Isolated):
         self.assertIn("permission no", await self.permit(listener, "PERMIT Bash ls", full_access=True))
         self.assertIn("permission yes", await self.permit(listener, "PERMIT Read /x"))
 
+    async def test_owners_read_only_servers_reach_every_lane_and_only_they_are_allowed(self):
+        runtime = ClaudeAcpRuntime(command=[sys.executable, FAKE], read_only_servers={"lookup": LOOKUP, "zaichang": LOOKUP})
+        await runtime.start()
+        try:
+            for lane in ("listener", "work"):
+                thread = (await runtime.start_thread("/unused", lane=lane))["thread"]["id"]
+                session = self.sessions()[-1]
+                self.assertEqual(session["tools"], ["mcp__lookup__find"])
+                self.assertIn("mcp__lookup", session["meta"]["claudeCode"]["options"]["allowedTools"])
+                await runtime.start_turn(thread, 'CALL lookup:find {"name": "张三"}')
+                said = []
+                while (event := await runtime.event(thread, timeout=10))["method"] != "turn/completed":
+                    if event["method"] == "item/completed" and event["params"]["item"]["type"] == "agentMessage":
+                        said.append(event["params"]["item"]["text"])
+                self.assertEqual(event["params"]["turn"]["status"], "completed")
+                self.assertIn("found:张三", said[-1])
+            ask = lambda name: runtime.permission({"sessionId": thread, "toolCall": {"_meta": {"claudeCode": {"toolName": name}}},
+                "options": [{"optionId": "yes", "kind": "allow_once"}, {"optionId": "no", "kind": "reject_once"}]})
+            self.assertEqual(ask("mcp__lookup__find")["outcome"]["optionId"], "yes")
+            self.assertEqual(ask("mcp__lookupx__find")["outcome"]["optionId"], "no")
+            self.assertEqual(ask("mcp__other__write")["outcome"]["optionId"], "no")
+        finally:
+            await runtime.close()
+        # Unconfigured: nothing extra is offered or allowed.
+        thread = (await self.runtime.start_thread("/unused", lane="work"))["thread"]["id"]
+        self.assertEqual(self.sessions()[-1]["tools"], [])
+        self.assertNotIn("permission yes", await self.permit(thread, "PERMIT mcp__lookup__find x"))
+
     async def test_a_closed_process_is_reported_and_leaves_nothing(self):
         thread = (await self.runtime.start_thread("/unused", lane="work"))["thread"]["id"]
         process, folder = self.runtime.process, self.runtime.socket_dir
@@ -159,6 +188,20 @@ class ConfiguredRoutes(Isolated):
         self.write({"model_routes": {"work": {"provider": "claude", "model": "sonnet\n"}}})
         self.assertNotIn("model_routes", rc.connectors())
 
+    def test_read_only_mcp_servers_are_validated_and_off_by_default(self):
+        self.write({})
+        self.assertNotIn("read_only_mcp_servers", rc.connectors())
+        self.write({"read_only_mcp_servers": {
+            "lookup": {"command": "/usr/bin/python3", "args": ["~/tools/lookup.py", "--read-only"]},
+            "relative": {"command": "python3"}, "Bad Name": {"command": "/bin/x"}, "zaichang": {"command": "/bin/x"},
+            "newline": {"command": "/bin/x", "args": ["a\nb"]}, "noargs": {"command": "/bin/y"},
+            "dotdot": {"command": "/bin/../x"}}})
+        self.assertEqual(rc.connectors()["read_only_mcp_servers"], {
+            "lookup": {"command": "/usr/bin/python3", "args": [str(Path("~/tools/lookup.py").expanduser()), "--read-only"]},
+            "noargs": {"command": "/bin/y", "args": []}})
+        self.write({"read_only_mcp_servers": {f"s{i}": {"command": "/bin/x"} for i in range(9)}})
+        self.assertEqual(len(rc.connectors()["read_only_mcp_servers"]), rc.MAX_READ_ONLY_MCP_SERVERS)
+
     def test_the_native_panel_offers_no_claude_choice(self):
         native = Path(rc.__file__).resolve().parent / "native"
         self.assertFalse([p.name for p in native.glob("*.swift") if "claude" in p.read_text(encoding="utf-8").lower()])
@@ -169,7 +212,8 @@ class AssistantOnClaude(Isolated):
         await super().asyncSetUp()
         (self.root / "data").mkdir()
         (self.root / "data/connectors.json").write_text(json.dumps({"schema": 1, "model_routes": {
-            "listener": {"provider": "claude", "model": "sonnet"}, "work": {"provider": "claude", "model": "haiku"}}}))
+            "listener": {"provider": "claude", "model": "sonnet"}, "work": {"provider": "claude", "model": "haiku"}},
+            "read_only_mcp_servers": {"lookup": LOOKUP}}))
         self.store = AssistantStore(self.root / "store")
 
         def codex(**_options):
@@ -205,6 +249,14 @@ class AssistantOnClaude(Isolated):
         self.assertIn("Bash", work["tools"])
         answer = [m["text"] for m in self.store.messages("w") if m["role"] == "assistant"][-1]
         self.assertIn("预算下周定", answer)
+        self.assertIn("mcp__lookup__find", self.sessions()[-1]["tools"])
+
+    async def test_a_request_can_look_a_name_up_in_the_owners_read_only_server(self):
+        await self.service.cmd_send("w", {"text": 'CALL lookup:find {"name": "合成人物"}'})
+        requests = lambda: [r for r in self.store.tasks("w") if r["kind"] == "work" and r["lane"] == "request"]
+        await self.wait(lambda: requests() and requests()[-1]["status"] == "completed")
+        answer = [m["text"] for m in self.store.messages("w") if m["role"] == "assistant"][-1]
+        self.assertIn("found:合成人物", answer)
 
     async def test_listening_runs_on_claude_with_its_own_role(self):
         await self.service.cmd_proactive("w", {"enabled": True})
@@ -214,6 +266,7 @@ class AssistantOnClaude(Isolated):
         self.assertEqual(listener["meta"]["claudeCode"]["options"]["tools"], READ_TOOLS)
         self.assertEqual(listener["meta"]["claudeCode"]["options"]["model"], "sonnet")
         self.assertIn("mcp__zaichang__say", listener["tools"])
+        self.assertIn("mcp__lookup__find", listener["tools"])
 
 
 if __name__ == "__main__":

@@ -130,6 +130,7 @@ Python 回归位于 `tests/`，原生检查位于 `native/checks/`。`scripts/of
 | `codex_work_model` | 可选，例如 `gpt-6.2-sol`。用于 Codex 交办的新执行任务。使用当前 Codex 客户端已支持的模型，默认 `gpt-6.1-terra` |
 | `model_routes` | 可选，只认 `listener`（旁听）和 `work`（提问与交办）两项，例如 `{ "listener": { "provider": "claude", "model": "sonnet", "adapter": "/绝对路径/claude-agent-acp/dist/index.js" } }`。`provider` 为 `codex` 或 `claude`，`model` 写模型档位而不是版本号。不写时两项都用 Codex。见下文「用自己的 Claude Code」 |
 | `time_zone` | 可选，如 `Asia/Shanghai`。写了以后，在场的时间显示、默认标题和导出都固定按这个时区，不随 Mac 的系统时区变（系统开着自动设置时区时，可能跟着 VPN 跑到国外）；不写就跟系统 |
+| `read_only_mcp_servers` | 可选，助理走 Claude Code 时用。`{ "名字": { "command": "/绝对路径", "args": ["..."] } }`，最多 4 个本机 stdio MCP 服务，例如按名字、别名和常见错听查人名、项目名的名单服务。名字为小写字母开头、32 字符内，不能叫 `zaichang`。旁听、用户请求和后台任务都能用，调用不再询问，所以只登记确实只读的服务；不经 shell 启动，不传环境变量。走 Codex 时改在 Codex 自己的 MCP 设置里登记 |
 
 人员加载器沿用候选接口：每项 `id` 为 `person:` 加 20 位小写十六进制，`name`、`aliases`、`organization`、`role` 和 `evidence`（第一项目根内的绝对文件路径列表）。加载器只返回候选，必须人工选择才能绑定。应用不写人员主本。仅配置人员术语表不启用此模块。
 

@@ -90,8 +90,11 @@ class ClaudeAcpRuntime:
 
     def __init__(self, *, on_request: Callable[[str, dict], Awaitable[dict]] | None = None, args=(),
                  model: str = "sonnet", adapter: str | None = None, command: list[str] | None = None,
-                 cli: str | None = None, check_login: bool | None = None):
+                 cli: str | None = None, check_login: bool | None = None, read_only_servers: dict | None = None):
         self.on_request = on_request
+        # The owner's own read-only MCP servers (connectors.json `read_only_mcp_servers`): offered to every
+        # lane and allowed without asking, since nothing they do changes anything. Off unless configured.
+        self.read_only_servers = {n: s for n, s in (read_only_servers or {}).items() if n != SERVER}
         self.model = model
         self.adapter = Path(adapter) if adapter else default_adapter()
         self.command = command
@@ -266,9 +269,12 @@ class ClaudeAcpRuntime:
             servers = [{"name": SERVER, "command": sys.executable, "args": ["-I", str(HERE / "claude_tools_mcp.py")],
                         "env": [{"name": "ZAICHANG_TOOLS_SOCKET", "value": self.socket},
                                 {"name": "ZAICHANG_TOOLS_TOKEN", "value": token}]}]
+        servers += [{"name": name, "command": s["command"], "args": list(s.get("args") or []), "env": []}
+                    for name, s in self.read_only_servers.items()]
         listening = lane == "listener"
         tools = READ_TOOLS if listening else READ_TOOLS + WRITE_TOOLS + ["Bash"]
-        options = {"tools": tools, "allowedTools": READ_TOOLS + ([f"mcp__{SERVER}"] if dynamic_tools else []),
+        allowed = READ_TOOLS + ([f"mcp__{SERVER}"] if dynamic_tools else []) + [f"mcp__{n}" for n in self.read_only_servers]
+        options = {"tools": tools, "allowedTools": allowed,
                    "settingSources": [], "extraArgs": {"strict-mcp-config": None}, "persistSession": False,
                    "allowDangerouslySkipPermissions": False, "model": model or self.model}
         meta = {"claudeCode": {"options": options}}
@@ -378,7 +384,8 @@ class ClaudeAcpRuntime:
         name = tool_name(call) or self.tool_names.get(call.get("toolCallId"), "")
         turn = self.turns.get(params.get("sessionId")) or {}
         raw = call.get("rawInput") or {}
-        if name.startswith(f"mcp__{SERVER}__") or name in READ_TOOLS:
+        if name.startswith(f"mcp__{SERVER}__") or name in READ_TOOLS or any(
+                name.startswith(f"mcp__{n}__") for n in self.read_only_servers):
             allow = True
         elif name in WRITE_TOOLS:
             target = raw.get("file_path") or raw.get("notebook_path")

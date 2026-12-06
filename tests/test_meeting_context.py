@@ -152,14 +152,22 @@ class MeetingContextTests(unittest.TestCase):
                     page = reader.read("s-old")
                     self.assertEqual(page["status"], "ok")
                     self.assertFalse(page["meeting"]["projection_updating"])
-                    self.assertNotIn("projection_state", page)
+                    # Readable, but a rebuild that stopped part way (maybe the first one) is never complete.
+                    self.assertTrue(page["meeting"]["projection_interrupted"])
+                    self.assertEqual(page["projection_state"], "rebuild_interrupted")
+                    self.assertIs(page["complete"], False)
+                    self.assertIs(page["speaker_labels_verified"], False)
                     self.assertEqual(page["segments"][0]["turns"][0]["speaker"], "合成人物")
-                    self.assertEqual(reader.search("s-old", "合成")["status"], "ok")
-                    self.assertEqual(reader.changes("s-old", 0)["status"], "ok")
+                    found = reader.search("s-old", "合成")
+                    self.assertEqual((found["status"], found["projection_state"]), ("ok", "rebuild_interrupted"))
+                    changed = reader.changes("s-old", 0)
+                    self.assertEqual((changed["status"], changed["projection_state"]), ("ok", "rebuild_interrupted"))
                     token = {"session": "s-old", "parent": "p1", "parent_revision": 1,
                              "kind": "turns", "index": 0, "turn_index": 0}
-                    self.assertEqual(reader.read("s-old", cursor=mc._encode_cursor(token))["status"], "ok")
-                    self.assertTrue(reader.archive_snapshot("s-old")["text"])
+                    more = reader.read("s-old", cursor=mc._encode_cursor(token))
+                    self.assertEqual((more["status"], more["complete"]), ("ok", False))
+                    with self.assertRaises(mc.ContextError):
+                        reader.archive_snapshot("s-old")
                 finally:
                     reader.close()
         # The same live writer still rebuilding a saved meeting it is not recording keeps saying so.
@@ -169,6 +177,39 @@ class MeetingContextTests(unittest.TestCase):
             self.assertEqual(reader.read("s-old")["status"], "updating")
             with self.assertRaises(mc.ContextError):
                 reader.archive_snapshot("s-old")
+        finally:
+            reader.close()
+
+    def test_rebuild_given_up_by_the_app_is_not_presented_as_complete(self):
+        # The app drops a rebuild at its deadline or when the view leaves: it writes the flag off and
+        # marks the rebuild interrupted. A first rebuild may have committed only some of the meeting.
+        self.meeting("s-first", phase="stopped")
+        metadata = json.loads(self.writer.execute("SELECT metadata FROM meetings").fetchone()[0])
+        metadata.update(transcription_complete=True, projection_interrupted=True)
+        self.writer.execute("UPDATE meetings SET metadata=?", (json.dumps(metadata),))
+        self.writer.commit()
+        self.segment("s-first", "p1", start=1)
+        self.state("s-other", phase="idle")
+        reader = self.reader()
+        try:
+            page = reader.read("s-first")
+            self.assertEqual((page["status"], page["projection_state"], page["complete"]),
+                             ("ok", "rebuild_interrupted", False))
+            self.assertEqual(page["coverage"]["scope"], "last_committed_projection")
+            with self.assertRaises(mc.ContextError):
+                reader.archive_snapshot("s-first")
+        finally:
+            reader.close()
+        # The next full rebuild publishes fresh metadata without the mark: complete again.
+        metadata.pop("projection_interrupted")
+        self.writer.execute("UPDATE meetings SET metadata=?", (json.dumps(metadata),))
+        self.writer.commit()
+        reader = self.reader()
+        try:
+            page = reader.read("s-first")
+            self.assertNotIn("projection_state", page)
+            self.assertNotIn("projection_interrupted", page["meeting"])
+            self.assertTrue(reader.archive_snapshot("s-first")["text"])
         finally:
             reader.close()
 

@@ -683,14 +683,16 @@ class AssistantRuntime:
                 self.runtime = None
                 self.runtime_threads.clear()
                 self.runtime_status, self.runtime_message = "unavailable", "Codex 连接已断开，正在重连"
-            routes = {lane: assistant_route(lane, connectors()) for lane in ("listener", "work")}
+            config = connectors()
+            routes = {lane: assistant_route(lane, config) for lane in ("listener", "work")}
             pools = {}
             for provider in dict.fromkeys(route["provider"] for route in routes.values()):
                 if provider == "claude":
                     # Only ever reached from the user's own model_routes; one Claude route names the adapter for both.
                     claude = next(r for r in routes.values() if r["provider"] == "claude")
                     factory = lambda claude=claude, **options: self.claude_factory(
-                        model=claude["model"], adapter=claude.get("adapter"), **options)
+                        model=claude["model"], adapter=claude.get("adapter"),
+                        read_only_servers=config.get("read_only_mcp_servers"), **options)
                 else:
                     factory = lambda **options: self.runtime_factory(**options)
                 pools[provider] = CodexPool(factory, on_request=self._on_server_request)

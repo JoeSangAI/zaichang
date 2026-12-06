@@ -130,8 +130,13 @@ class Reader:
         if metadata["projection_updating"] and not self._writer_alive(metadata):
             # Only the running writer that set the flag can finish the rebuild. If
             # that run has quit or crashed, nobody is updating: the last committed
-            # projection is the answer, not an "updating" that never ends.
+            # projection is the answer, not an "updating" that never ends. It is
+            # still a rebuild that stopped part way (possibly the first one, with
+            # nothing complete before it), so it is never presented as complete.
             metadata["projection_updating"] = False
+            metadata["projection_interrupted"] = True
+        if metadata.get("projection_interrupted") is not True:
+            metadata.pop("projection_interrupted", None)
         return metadata, int(row[1])
 
     def _writer_alive(self, metadata: dict[str, Any]) -> bool:
@@ -204,6 +209,8 @@ class Reader:
             if token.get("session") != session or token.get("kind") not in {"text", "texts", "turns", "parts"}:
                 raise ContextError("invalid_cursor")
             result = self._read_continuation(session, metadata, revision, token)
+            if metadata.get("projection_interrupted"):
+                result.update(_interrupted_fields())
             if metadata.get("projection_updating"):
                 result.update(status="updating", speaker_labels_verified=False,
                               projection_state="committed_text_pending_speaker_projection")
@@ -226,6 +233,7 @@ class Reader:
         metadata, revision = self._meeting(session)
         if (metadata.get("phase") not in {"paused", "stopped", "ended"}
                 or metadata.get("local_only") or metadata.get("projection_updating")
+                or metadata.get("projection_interrupted")
                 or metadata.get("transcription_complete") is not True):
             raise ContextError("meeting_not_ready_for_archive")
         total = self.conn.execute(
@@ -534,6 +542,9 @@ class Reader:
                          "truncated": False},
             "segments": [],
         }
+        if metadata.get("projection_interrupted"):
+            data.update(_interrupted_fields())
+            data["coverage"]["scope"] = "last_committed_projection"
         if metadata.get("projection_updating"):
             data["status"] = "updating"
             data["projection_state"] = "committed_text_pending_speaker_projection"
@@ -775,8 +786,18 @@ def _note_clock(clock: Any, relative: float) -> str:
         raise ContextError("note_clock_unavailable") from exc
 
 
+def _interrupted_fields() -> dict[str, Any]:
+    """A rebuild that stopped part way: readable, but neither complete nor current.
+
+    Opening the meeting in the app rebuilds it; until then the text may lack turns
+    (all of them after the stop, if it was the first rebuild) and names may be old.
+    """
+    return {"projection_state": "rebuild_interrupted", "complete": False,
+            "speaker_labels_verified": False}
+
+
 def _safe_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
-    keys = ("session", "title", "phase", "local_only", "projection_updating",
+    keys = ("session", "title", "phase", "local_only", "projection_updating", "projection_interrupted",
             "recording_elapsed_seconds", "updated_at", "writer_id", "asr_states",
             "transcription_complete")
     result = {}

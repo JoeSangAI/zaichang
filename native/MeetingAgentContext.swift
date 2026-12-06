@@ -247,6 +247,9 @@ final class MeetingContextPublisher {
     func finishProjection(session:String) {
         lock.lock();defer{lock.unlock()}
         guard !deletedSessions.contains(session),var info=metadata[session] else{return}
+        // The rebuild was given up, not finished: what is committed may lack turns (all of them on a first
+        // rebuild), so readers are told it stopped part way. The next full rebuild publishes fresh metadata.
+        if info["projection_updating"] as? Bool==true || pending[session] != nil {info["projection_interrupted"]=true}
         info["projection_updating"]=false;info["updated_at"]=Date().timeIntervalSince1970
         metadata[session]=info;dirtyMetadata.insert(session);scheduleLocked()
     }
