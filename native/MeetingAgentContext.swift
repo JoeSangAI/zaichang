@@ -412,7 +412,10 @@ extension Delegate {
     }
     func updateMeetingContext() {
         if let info=contextMetadata(){documentContextPublisher?.update(info)}
-        else if !isHistoryReader,contextSession != nil,activeSession != contextSession {contextSession=nil;contextPublisher?.clearCurrent()}
+        else if !isHistoryReader,let left=contextSession,activeSession != left {
+            // Nobody rebuilds a meeting this view has left: its last committed text must not stay "updating" forever.
+            contextPublisher?.finishProjection(session:left);contextSession=nil;contextPublisher?.clearCurrent()
+        }
         trackMeetingNotesContext()
     }
     private func trackMeetingNotesContext() {

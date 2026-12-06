@@ -127,7 +127,18 @@ class Reader:
             raise ContextError("invalid_meeting_metadata")
         if not isinstance(metadata.get("projection_updating"), bool):
             raise ContextError("invalid_meeting_metadata")
+        if metadata["projection_updating"] and not self._writer_alive(metadata):
+            # Only the running writer that set the flag can finish the rebuild. If
+            # that run has quit or crashed, nobody is updating: the last committed
+            # projection is the answer, not an "updating" that never ends.
+            metadata["projection_updating"] = False
         return metadata, int(row[1])
+
+    def _writer_alive(self, metadata: dict[str, Any]) -> bool:
+        current = self._current()
+        return bool(current and isinstance(metadata.get("writer_id"), str)
+                    and current.get("writer_id") == metadata.get("writer_id")
+                    and _state_is_live(current, self.now))
 
     def _mode(self, session: str, metadata: dict[str, Any]) -> str:
         current = self._current()

@@ -565,7 +565,7 @@ extension Delegate {
     }
     /// A saved meeting left while its transcript was still being rebuilt keeps saying "updating" to every reader of the
     /// shared context, because only the view on a meeting publishes its state. The view is kept until the rebuild is done
-    /// and has said so; one that never finishes is dropped and the meeting stays "updating", as before.
+    /// and has said so; one that never finishes is dropped and its last committed text stops claiming to be "updating".
     func retireHistoryReader(replacement:Delegate?) {
         guard let reader=historyReader,let session=reader.activeSession,reader.fullTranscriptRefreshPending || reader.fullRefreshBuildInFlight else{return}
         retiringReaders.removeAll{$0.reader.activeSession==session}
@@ -579,7 +579,9 @@ extension Delegate {
             let reader=entry.reader
             if (historyReader !== reader && reader.activeSession==historyReader?.activeSession) || reader.activeSession==activeSession {return true}
             if !reader.fullTranscriptRefreshPending && !reader.fullRefreshBuildInFlight {reader.updateMeetingContext();return true}
-            return Date()>entry.deadline
+            guard Date()>entry.deadline else{return false}
+            if let session=reader.activeSession {contextPublisher?.finishProjection(session:session)}
+            return true
         }
         guard !retiringReaders.isEmpty else{return}
         for entry in retiringReaders where !entry.reader.fullRefreshBuildInFlight {entry.reader.scheduleTranscriptRender()}

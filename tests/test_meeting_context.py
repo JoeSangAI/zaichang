@@ -100,7 +100,7 @@ class MeetingContextTests(unittest.TestCase):
         self.writer.commit()
 
     def test_archive_snapshot_is_complete_and_blocks_unsettled_sources(self):
-        self.meeting("s-live", phase="paused")
+        self.meeting("s-live", phase="paused"); self.state("s-live", phase="paused")
         metadata = json.loads(self.writer.execute("SELECT metadata FROM meetings").fetchone()[0])
         metadata["transcription_complete"] = True
         self.writer.execute("UPDATE meetings SET metadata=?", (json.dumps(metadata),))
@@ -125,6 +125,52 @@ class MeetingContextTests(unittest.TestCase):
                     reader.archive_snapshot("s-live")
             finally:
                 reader.close()
+
+    def test_updating_left_by_a_writer_that_is_gone_is_not_reported_as_updating(self):
+        # A rebuild abandoned when its run quit, crashed or was replaced can never finish:
+        # the reader must fall back to the last committed projection, not "updating" forever.
+        self.meeting("s-old", phase="stopped", updating=True)
+        self.segment("s-old", "p1", start=1, payload=[linked_turn()])
+        metadata = json.loads(self.writer.execute("SELECT metadata FROM meetings").fetchone()[0])
+        metadata["transcription_complete"] = True
+        self.writer.execute("UPDATE meetings SET metadata=?", (json.dumps(metadata),))
+        self.writer.commit()
+        dead_pid = 2 ** 22 + 12345
+        gone = {
+            "no_writer_state": lambda: self.writer.execute("DELETE FROM state"),
+            "writer_process_exited": lambda: self.state("s-other", phase="idle", pid=dead_pid),
+            "heartbeat_stale": lambda: self.state("s-other", phase="idle", heartbeat=time.time() - 60),
+            "new_writer_after_restart": lambda: self.writer.execute(
+                "UPDATE state SET value=json_set(value,'$.writer_id','writer-b')"),
+        }
+        for case, make_gone in gone.items():
+            with self.subTest(case):
+                self.state("s-other", phase="idle")
+                make_gone(); self.writer.commit()
+                reader = self.reader()
+                try:
+                    page = reader.read("s-old")
+                    self.assertEqual(page["status"], "ok")
+                    self.assertFalse(page["meeting"]["projection_updating"])
+                    self.assertNotIn("projection_state", page)
+                    self.assertEqual(page["segments"][0]["turns"][0]["speaker"], "合成人物")
+                    self.assertEqual(reader.search("s-old", "合成")["status"], "ok")
+                    self.assertEqual(reader.changes("s-old", 0)["status"], "ok")
+                    token = {"session": "s-old", "parent": "p1", "parent_revision": 1,
+                             "kind": "turns", "index": 0, "turn_index": 0}
+                    self.assertEqual(reader.read("s-old", cursor=mc._encode_cursor(token))["status"], "ok")
+                    self.assertTrue(reader.archive_snapshot("s-old")["text"])
+                finally:
+                    reader.close()
+        # The same live writer still rebuilding a saved meeting it is not recording keeps saying so.
+        self.state("s-other", phase="idle")
+        reader = self.reader()
+        try:
+            self.assertEqual(reader.read("s-old")["status"], "updating")
+            with self.assertRaises(mc.ContextError):
+                reader.archive_snapshot("s-old")
+        finally:
+            reader.close()
 
     def test_settled_archive_preserves_nonfinal_words_without_promoting_them(self):
         self.meeting("s-live", phase="stopped")
@@ -477,6 +523,7 @@ class MeetingContextTests(unittest.TestCase):
 
     def test_updating_continuations_preserve_words_and_mask_stale_names(self):
         self.meeting("s-live", updating=True)
+        self.state("s-live", phase="stopped")
         self.segment("s-live", "p1", start=1)
         reader = self.reader()
         try:
