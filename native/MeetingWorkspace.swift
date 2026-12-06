@@ -638,7 +638,7 @@ extension Delegate {
             request["local_only"]=true;request["local_recording_confirmed"]=true;request["local_max_seconds"]=3600
             startWorker(nil,overrideRequest:request)
         } else {
-            guard metadata["asr_destination"] as? String=="dashscope.aliyuncs.com",
+            guard metadata["asr_destination"] as? String==ModelRoutes.dashScopeHost,
                   metadata["capture_mode"] as? String != "local_only" else {
                 phase.phase = .failed;phase.error="转写服务配置不可用；已有内容保留";updateUI();return
             }

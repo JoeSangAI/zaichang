@@ -135,7 +135,7 @@ struct Config: Decodable {
               !key.contains("\n"), !key.contains("\r"),
               remainingUploadSeconds.map({$0.isFinite && $0>0 && $0<=14400}) ?? true,
               maxSeconds > 0, maxSeconds <= (isLocalOnly ? 7200:cloudSessionConfirmed==true ? 7200:450),
-              model == "qwen-audio-3.0-asr-flash-streaming", [400, 800, 1300].contains(silenceMS)
+              model == ModelRoutes.asr.model, [400, 800, 1300].contains(silenceMS)
         else { throw Failure(code: "invalid_config") }
     }
 }
@@ -899,7 +899,7 @@ actor Lane {
         self.sourceMetadata=metadata;self.sessionBudget=budget
         self.track = track; self.config = config
         self.speakerEpoch=preparedEpoch ?? UUID().uuidString;self.task = UUID().uuidString; self.speakerPipeline = prepared;self.speakerReady=prepared != nil
-        var request = URLRequest(url: URL(string: "wss://dashscope.aliyuncs.com/api-ws/v1/inference/")!)
+        var request = URLRequest(url: ModelRoutes.dashScopeRealtimeURL)
         request.setValue("Bearer " + config.key, forHTTPHeaderField: "Authorization")
         // Standard URLSession trust validation, no custom trust bypass or redirects.
         self.socketFactory=socketFactory ?? {URLSession.shared.webSocketTask(with:request)}
@@ -942,7 +942,7 @@ actor Lane {
         publish(["type":"asr_replay","track":track,"discard_segment_ids":Array(partialIDs),"resume_sample":cursor/2])
         partialIDs=[];taskAttemptedBytes=0;task=UUID().uuidString;replayBase=cursor;origin=nil;closing=false;finished=false;ready=false;transportFailed=false;transportError=nil;providerCounter=0
         if counted {retryCount+=1}
-        var request=URLRequest(url:URL(string:"wss://dashscope.aliyuncs.com/api-ws/v1/inference/")!)
+        var request=URLRequest(url:ModelRoutes.dashScopeRealtimeURL)
         request.setValue("Bearer "+config.key,forHTTPHeaderField:"Authorization");ws=socketFactory()
     }
     // Where a new task may resume without losing speech. The provider answers in
@@ -1383,7 +1383,7 @@ func journalTransportFixture(root:URL,fixture:URL) async throws->[String:Any] {
     box.seal();store.wait()
     var sockets:[FixtureSocket]=[]
     let factory:()->ASRSocket={let socket=FixtureSocket(fail:sockets.isEmpty);sockets.append(socket);return socket}
-    let config=Config(session:"offline-protocol",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:10,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
+    let config=Config(session:"offline-protocol",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:10,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
     let lane=Lane(track:"mic",config:config,socketFactory:factory);await lane.attachJournal(store)
     await runJournalASR(lane:lane,box:box,store:store,track:"mic",origin:start,onCacheFailure:{_ in preconditionFailure()})
     await lane.stop();store.wait();let metrics=await lane.metrics()
@@ -1417,7 +1417,7 @@ func journalTransportFixture(root:URL,fixture:URL) async throws->[String:Any] {
     for index in 0..<130 {parkBox.put(index<110 ? Data(count:3200):tone,at:start+Double(index)/10)}
     parkBox.seal();parkStore.wait()
     var parkSockets:[FixtureSocket]=[]
-    let parkLane=Lane(track:"mic",config:Config(session:"offline-protocol",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:20,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil),socketFactory:{let socket=FixtureSocket(fail:false,quiet:parkSockets.isEmpty);parkSockets.append(socket);return socket});await parkLane.attachJournal(parkStore)
+    let parkLane=Lane(track:"mic",config:Config(session:"offline-protocol",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:20,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil),socketFactory:{let socket=FixtureSocket(fail:false,quiet:parkSockets.isEmpty);parkSockets.append(socket);return socket});await parkLane.attachJournal(parkStore)
     await runJournalASR(lane:parkLane,box:parkBox,store:parkStore,track:"mic",origin:start,onCacheFailure:{_ in preconditionFailure()})
     await parkLane.stop();parkStore.wait();let parkMetrics=await parkLane.metrics()
     precondition(parkSockets.count==2 && parkSockets[0].sentBytes()==320000 && parkSockets[1].sentBytes()==80000 && parkMetrics["automatic_asr_retries"] as? Int==0)
@@ -1439,7 +1439,7 @@ func resumeCachedMeeting(config:Config,id:String,base:URL=meetingCacheRoot(),fac
     var approved=metadata,metadataChanged=false
     if metadata["capture_mode"] as? String=="local_only",metadata["upload_authorized"] as? Bool != true {
         guard config.resumeUploadConfirmed==true else{throw Failure(code:"local_audio_upload_not_confirmed")}
-        approved["upload_authorized"]=true;approved["asr_destination"]="dashscope.aliyuncs.com";approved["upload_confirmed_at"]=Date().timeIntervalSince1970;if config.cloudSessionConfirmed==true {approved["cloud_session_authorized"]=true;approved["unlimited_session"]=config.unlimitedSession==true;if config.unlimitedSession != true {approved["cloud_audio_ceiling_seconds"]=14400;approved["cloud_budget_yuan"]=5}};metadataChanged=true
+        approved["upload_authorized"]=true;approved["asr_destination"]=ModelRoutes.dashScopeHost;approved["upload_confirmed_at"]=Date().timeIntervalSince1970;if config.cloudSessionConfirmed==true {approved["cloud_session_authorized"]=true;approved["unlimited_session"]=config.unlimitedSession==true;if config.unlimitedSession != true {approved["cloud_audio_ceiling_seconds"]=14400;approved["cloud_budget_yuan"]=5}};metadataChanged=true
     }
     if metadataChanged {try JSONSerialization.data(withJSONObject:approved,options:[.sortedKeys]).write(to:meeting.directory.appendingPathComponent("meeting.json"),options:.atomic)}
     var stores:[String:RecordingJournal]=[:];var lanes:[String:Lane]=[:];var jobs:[()->Task<Void,Never>]=[]
@@ -1611,14 +1611,14 @@ struct CaptureControlAcknowledgement {
                 guard metadata["fixture"] as? Bool==true,metadata["audio_is_synthetic_silence"] as? Bool==true,meeting.tracks==["mic"],meeting.writtenBytes==160000,let session=metadata["session"] as? String,session=="qa-"+meeting.id else{throw Failure(code:"offline_fixture_scope_invalid")}
                 let store=try RecordingJournal(directory:meeting.directory,track:"mic");var cursor=0
                 while let (packet,_)=try store.read(cursor){guard packet.allSatisfy({$0==0}) else{throw Failure(code:"offline_fixture_scope_invalid")};cursor+=packet.count}
-                let config=Config(session:session,bundle:"*microphone*",key:"",confirmed:true,maxSeconds:args[3]=="limited" ? 1:10,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
+                let config=Config(session:session,bundle:"*microphone*",key:"",confirmed:true,maxSeconds:args[3]=="limited" ? 1:10,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
                 var sockets=0;let factory:()->ASRSocket={let first=sockets==0;sockets+=1;return FixtureSocket(fail:args[3]=="disconnect" && first,offline:args[3]=="offline",delay:args[3]=="slow" ? 50_000_000:1_000_000)}
                 try await resumeCachedMeeting(config:config,id:args[2],base:base,factory:factory,retryLimit:2,retryDelay:0.01);return
             }
             if args.count==4,args[1]=="--recovery-fixture" {
                 guard let root=Bundle.main.object(forInfoDictionaryKey:"AdapterRoot") as? String,Bundle.main.object(forInfoDictionaryKey:"OfflineOnly") as? Bool==true || Bundle.main.object(forInfoDictionaryKey:"TrialCandidate") as? Bool==true,UUID(uuidString:args[2]) != nil,["normal","offline","disconnect","limited","slow"].contains(args[3]) else{throw Failure(code:"offline_fixture_scope_invalid")}
                 let base=URL(fileURLWithPath:root+"/native/validation-workflow/recovery-ui-fixtures");guard let meeting=try cachedMeetings(in:base).first(where:{$0.id==args[2]}) else{throw Failure(code:"fixture_missing")};let metadata=try meeting.metadata()
-                let config=Config(session:metadata["session"] as! String,bundle:"*microphone*",key:"",confirmed:true,maxSeconds:args[3]=="limited" ? 1:10,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
+                let config=Config(session:metadata["session"] as! String,bundle:"*microphone*",key:"",confirmed:true,maxSeconds:args[3]=="limited" ? 1:10,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
                 var sockets=0;let factory:()->ASRSocket={let first=sockets==0;sockets+=1;return FixtureSocket(fail:args[3]=="disconnect" && first,offline:args[3]=="offline",delay:args[3]=="slow" ? 50_000_000:1_000_000)}
                 try await resumeCachedMeeting(config:config,id:args[2],base:base,factory:factory,retryLimit:2,retryDelay:0.01);return
             }
@@ -1763,7 +1763,7 @@ struct CaptureControlAcknowledgement {
             if config.appendCaptureCacheID != nil {
                 guard let value=try JSONSerialization.jsonObject(with:Data(contentsOf:cacheDirectory.appendingPathComponent("meeting.json"))) as? [String:Any],
                       value["session"] as? String==config.session,value["bundle"] as? String==config.bundle,
-                      value["asr_model"] as? String==config.model,value["capture_mode"] as? String != "local_only" else{throw Failure(code:"append_capture_scope_invalid")}
+                      ModelRoutes.acceptsRecordedASRModel(value["asr_model"] as? String),value["capture_mode"] as? String != "local_only" else{throw Failure(code:"append_capture_scope_invalid")}
                 oldInfo=value;oldTracks=try meetingAudioTracks(in:cacheDirectory,transcriptOnly:false)
             } else {oldInfo=[:];oldTracks=[]}
             let reserved=reservedMeetingAudioTracks(in:cacheDirectory,metadata:oldInfo)
@@ -1778,7 +1778,7 @@ struct CaptureControlAcknowledgement {
             let state=CaptureRunState()
             var journals:[String:RecordingJournal]=[:]
             for track in active {journals[track]=try RecordingJournal(directory:cacheDirectory,track:physical[track]!)}
-            var meetingInfo:[String:Any]=oldInfo.isEmpty ? ["session":config.session,"cache_id":cacheID,"bundle":config.bundle,"mic_enabled":config.useMic,"created_at":Date().timeIntervalSince1970,"capture_mode":"cloud","asr_destination":"dashscope.aliyuncs.com","asr_model":config.model] : oldInfo
+            var meetingInfo:[String:Any]=oldInfo.isEmpty ? ["session":config.session,"cache_id":cacheID,"bundle":config.bundle,"mic_enabled":config.useMic,"created_at":Date().timeIntervalSince1970,"capture_mode":"cloud","asr_destination":ModelRoutes.dashScopeHost,"asr_model":config.model] : oldInfo
             if config.appendCaptureCacheID != nil,meetingInfo["archive_only_before_append"] as? Bool != true,
                FileManager.default.fileExists(atPath:cacheDirectory.appendingPathComponent("archived-transcript.txt").path),
                oldTracks.filter({isTranscriptAudioTrack($0)}).allSatisfy({track in
@@ -1819,7 +1819,7 @@ struct CaptureControlAcknowledgement {
                 while captureClock.origin()==nil && interrupted==0 && ProcessInfo.processInfo.systemUptime<firstPCMDeadline {for box in boxes.values {try box.checkFault()};try await Task.sleep(nanoseconds:10_000_000)}
                 guard let origin=captureClock.origin(),interrupted==0 else{throw Failure(code:interrupted != 0 ? "user_stopped_before_capture":"no_sound")}
                 meetingInfo["capture_origin_uptime"]=origin;try persistClock()
-                emit(["type":"started","audio_frames_received":true,"session":config.session,"destination":"dashscope.aliyuncs.com","model":config.model,"absolute_clock":captureClock.absoluteClock(),"capture_origin_uptime":origin,"audio_storage":"local_segmented_recoverable","cache_id":cacheID,"speaker_loading":true,"append_capture":config.appendCaptureCacheID != nil])
+                emit(["type":"started","audio_frames_received":true,"session":config.session,"destination":ModelRoutes.dashScopeHost,"model":config.model,"absolute_clock":captureClock.absoluteClock(),"capture_origin_uptime":origin,"audio_storage":"local_segmented_recoverable","cache_id":cacheID,"speaker_loading":true,"append_capture":config.appendCaptureCacheID != nil])
                 sourceWatcher=Task {
                     while !Task.isCancelled && state.snapshot().0==nil {
                         if getppid() != launcherPID {stopCapture("launcher_exited");interrupted=2;return}

@@ -29,9 +29,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-API_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
-API_HOST = "dashscope.aliyuncs.com"
-MODEL = "qwen3.8-omni-flash"
+from runtime_config import DASHSCOPE_CHAT_URL, DASHSCOPE_HOST, model_for
+
+API_URL = DASHSCOPE_CHAT_URL
+API_HOST = DASHSCOPE_HOST
+MODEL = model_for("coarse_audio")
 PROMPT_REVISION = "clear-transcript-2"
 LEGACY_PROMPT_REVISION = "term-guide-5"
 SEMANTIC_PROMPT_REVISION = "residual-speaker-1"

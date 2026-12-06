@@ -134,7 +134,7 @@ class FakeOverviewModel:
                 {"segment_id": source_id, "quote": "不知道 纸鸮展台有没有办过夜间导览"}]}],
             "decisions": [], "actions": [], "open_questions": [{"text": "纸鸮展台是否办过夜间导览？", "evidence": [
                 {"segment_id": source_id, "quote": "纸鸮展台有没有办过夜间导览"}]}]}, ensure_ascii=False)
-        return {"text": text, "model": "deepseek-v4.1-flash", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        return {"text": text, "model": assistant_runtime.OVERVIEW_MODEL, "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
 
 
 class FakeMember:

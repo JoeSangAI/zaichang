@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import assistant_runtime as ar
+from runtime_config import DASHSCOPE_CHAT_URL
 from tests import test_assistant_runtime as fixtures
 
 
@@ -183,7 +184,7 @@ class MeetingIncrementalOverviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unparseable_reply_fails_without_retrying_the_same_text(self):
         async def garbage(key, prompt, timeout):
-            return {"text": "这不是 JSON", "model": "deepseek-v4.1-flash", "usage": None}
+            return {"text": "这不是 JSON", "model": ar.OVERVIEW_MODEL, "usage": None}
         calls = []
         async def counted(key, prompt, timeout):
             calls.append(prompt); return await garbage(key, prompt, timeout)
@@ -282,13 +283,13 @@ class BailianClientTests(unittest.TestCase):
             return ar._call_overview_model("secret-key", "会议原文", 60), opener
 
     def test_request_is_json_object_without_thinking_and_keeps_the_meeting_last(self):
-        reply = json.dumps({"model": "deepseek-v4.1-flash", "usage": {"prompt_tokens": 9}, "choices": [
+        reply = json.dumps({"model": ar.OVERVIEW_MODEL, "usage": {"prompt_tokens": 9}, "choices": [
             {"finish_reason": "stop", "message": {"content": "{}"}}]}).encode()
         result, opener = self.call(reply)
-        self.assertEqual(result, {"text": "{}", "model": "deepseek-v4.1-flash", "usage": {"prompt_tokens": 9}})
+        self.assertEqual(result, {"text": "{}", "model": ar.OVERVIEW_MODEL, "usage": {"prompt_tokens": 9}})
         body = json.loads(opener.request.data)
-        self.assertEqual(opener.request.full_url, "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
-        self.assertEqual(body["model"], "deepseek-v4.1-flash")
+        self.assertEqual(opener.request.full_url, DASHSCOPE_CHAT_URL)
+        self.assertEqual(body["model"], ar.OVERVIEW_MODEL)
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertIs(body["enable_thinking"], False)
         self.assertIn("JSON", body["messages"][0]["content"])

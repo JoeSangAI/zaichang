@@ -5,6 +5,9 @@ from pathlib import Path
 from unittest.mock import patch
 import gui_worker
 import live_trial
+from runtime_config import DASHSCOPE_HOST, model_for
+
+ASR_MODEL = model_for('asr')
 
 class GUIContract(unittest.TestCase):
     def test_append_capture_reuses_session_but_ignores_old_terms(self):
@@ -14,7 +17,7 @@ class GUIContract(unittest.TestCase):
             cache=Path(folder)/'Library/Application Support/ZaichangStandalone/SessionCache'/cache_id
             cache.mkdir(parents=True)
             cache.joinpath('meeting.json').write_text(json.dumps(dict(session='same-session',bundle='*system*',
-                asr_model='qwen-audio-3.0-asr-flash-streaming',capture_mode='cloud',
+                asr_model=ASR_MODEL,capture_mode='cloud',
                 asr_vocabulary_confirmed=True,asr_vocabulary={'张三':5})))
             request=dict(bundle='*system*',key='synthetic-test',cloud_session_confirmed=True,
                          user_launch_confirmed=True,source_scope_confirmed=True,mic_enabled=True,
@@ -30,7 +33,7 @@ class GUIContract(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gui_worker.cloud_session_config(request)
             cache.joinpath('meeting.json').write_text(json.dumps(dict(session='same-session',bundle='*system*',
-                asr_model='qwen-audio-3.0-asr-flash-streaming',capture_mode='local_only',upload_authorized=True)))
+                asr_model=ASR_MODEL,capture_mode='local_only',upload_authorized=True)))
             local=dict(bundle='*system*',local_only=True,local_recording_confirmed=True,
                        user_launch_confirmed=True,source_scope_confirmed=True,mic_enabled=True,
                        append_capture_cache_id=cache_id)
@@ -44,8 +47,8 @@ class GUIContract(unittest.TestCase):
             self.assertFalse(any('Vocabulary' in k for k in gui_worker.cloud_session_config(request)))
             cid=str(uuid.uuid4());cache=Path(folder)/'Library/Application Support/ZaichangStandalone/SessionCache'/cid
             cache.mkdir(parents=True)
-            meta=dict(session='resume-session',bundle='*system*',asr_model='qwen-audio-3.0-asr-flash-streaming',
-                      cloud_session_authorized=True,asr_destination='dashscope.aliyuncs.com',
+            meta=dict(session='resume-session',bundle='*system*',asr_model=ASR_MODEL,
+                      cloud_session_authorized=True,asr_destination=DASHSCOPE_HOST,
                       asr_vocabulary={'星笺':5},asr_vocabulary_confirmed=True)
             path=cache/'meeting.json';path.write_text(json.dumps(meta));before=path.read_bytes()
             request['resume_cache_id']=cid
@@ -219,11 +222,11 @@ class RecoveryRequest(unittest.TestCase):
         import uuid
         with tempfile.TemporaryDirectory() as folder:
             cache_id=str(uuid.uuid4());root=Path(folder);directory=root/'Library/Application Support/ZaichangStandalone/SessionCache'/cache_id;directory.mkdir(parents=True)
-            (directory/'meeting.json').write_text(json.dumps({'session':'previous-session','bundle':'*microphone*','asr_destination':'dashscope.aliyuncs.com','asr_model':'qwen-audio-3.0-asr-flash-streaming'}))
+            (directory/'meeting.json').write_text(json.dumps({'session':'previous-session','bundle':'*microphone*','asr_destination':DASHSCOPE_HOST,'asr_model':ASR_MODEL}))
             with patch.object(Path,'home',return_value=root):
                 config=gui_worker.validate_request(self.request(cache_id),0,0)
                 self.assertEqual(config['resumeCacheID'],cache_id);self.assertEqual(config['session'],'previous-session')
-                (directory/'meeting.json').write_text(json.dumps({'session':'previous-session','bundle':'*microphone*','asr_destination':'unknown.example','asr_model':'qwen-audio-3.0-asr-flash-streaming'}))
+                (directory/'meeting.json').write_text(json.dumps({'session':'previous-session','bundle':'*microphone*','asr_destination':'unknown.example','asr_model':ASR_MODEL}))
                 with self.assertRaisesRegex(ValueError,'范围变化'):gui_worker.validate_request(self.request(cache_id),0,0)
     def test_recovery_scope_path_cannot_escape_or_follow_session_symlink(self):
         with self.assertRaises(ValueError):gui_worker.validate_request(self.request('../other'),0,0)
@@ -269,7 +272,7 @@ class IndependentCloudSessionContract(unittest.TestCase):
         import uuid
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);cid=str(uuid.uuid4());directory=root/'Library/Application Support/ZaichangStandalone/SessionCache'/cid;directory.mkdir(parents=True)
-            metadata=dict(session='same-session',bundle='*microphone*',asr_model='qwen-audio-3.0-asr-flash-streaming',asr_destination='dashscope.aliyuncs.com',cloud_session_authorized=True,cloud_audio_ceiling_seconds=14400)
+            metadata=dict(session='same-session',bundle='*microphone*',asr_model=ASR_MODEL,asr_destination=DASHSCOPE_HOST,cloud_session_authorized=True,cloud_audio_ceiling_seconds=14400)
             (directory/'meeting.json').write_text(json.dumps(metadata));(directory/'mic-manifest.json').write_text('{}');(directory/'remote-manifest.json').write_text('{}')
             req=self.request();req['resume_cache_id']=cid
             with patch.object(Path,'home',return_value=root):
@@ -281,7 +284,7 @@ class IndependentCloudSessionContract(unittest.TestCase):
         import uuid
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);cid=str(uuid.uuid4());directory=root/'Library/Application Support/ZaichangStandalone/SessionCache'/cid;directory.mkdir(parents=True)
-            metadata=dict(session='same-session',bundle='*microphone*',asr_model='qwen-audio-3.0-asr-flash-streaming',asr_destination='dashscope.aliyuncs.com',cloud_session_authorized=True,cloud_audio_ceiling_seconds=14400)
+            metadata=dict(session='same-session',bundle='*microphone*',asr_model=ASR_MODEL,asr_destination=DASHSCOPE_HOST,cloud_session_authorized=True,cloud_audio_ceiling_seconds=14400)
             (directory/'meeting.json').write_text(json.dumps(metadata));(directory/'mic-manifest.json').write_text('{}')
             (directory/'session-usage.json').write_text(json.dumps({'cumulative_input_audio_seconds':13000,'cumulative_estimated_yuan':'4.29'}))
             req=self.request();req['resume_cache_id']=cid
@@ -298,7 +301,7 @@ class IndependentCloudSessionContract(unittest.TestCase):
         import uuid
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);cid=str(uuid.uuid4());directory=root/'Library/Application Support/ZaichangStandalone/SessionCache'/cid;directory.mkdir(parents=True)
-            (directory/'meeting.json').write_text(json.dumps(dict(session='same-session',bundle='*microphone*',asr_model='qwen-audio-3.0-asr-flash-streaming',asr_destination='dashscope.aliyuncs.com',cloud_session_authorized=True,cloud_audio_ceiling_seconds=14400)))
+            (directory/'meeting.json').write_text(json.dumps(dict(session='same-session',bundle='*microphone*',asr_model=ASR_MODEL,asr_destination=DASHSCOPE_HOST,cloud_session_authorized=True,cloud_audio_ceiling_seconds=14400)))
             for i in range(1,81):(directory/f'remote-g{i}-manifest.json').write_text('{}')
             (directory/'session-usage.json').write_text(json.dumps({'cumulative_input_audio_seconds':14000}))
             req=self.request();req['resume_cache_id']=cid
@@ -310,7 +313,7 @@ class IndependentCloudSessionContract(unittest.TestCase):
         import uuid
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder);cid=str(uuid.uuid4());directory=root/'Library/Application Support/ZaichangStandalone/SessionCache'/cid;directory.mkdir(parents=True)
-            (directory/'meeting.json').write_text(json.dumps(dict(session='local-session',bundle='*microphone*',asr_model='qwen-audio-3.0-asr-flash-streaming',capture_mode='local_only',upload_authorized=False)))
+            (directory/'meeting.json').write_text(json.dumps(dict(session='local-session',bundle='*microphone*',asr_model=ASR_MODEL,capture_mode='local_only',upload_authorized=False)))
             (directory/'mic-manifest.json').write_text('{}');req=self.request();req['resume_cache_id']=cid
             with patch.object(Path,'home',return_value=root):
                 with self.assertRaisesRegex(ValueError,'local_audio_upload_not_confirmed'):gui_worker.cloud_session_config(req)

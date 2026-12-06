@@ -219,7 +219,7 @@ extension Delegate {
                     guard let meeting=try cachedMeetings(in:base).first(where:{$0.id==cacheID}) else{throw Failure(code:"coarse_meeting_missing")}
                     let metadata=try meeting.metadata()
                     guard metadata["session"] as? String==session,metadata["cloud_session_authorized"] as? Bool==true,
-                          metadata["asr_destination"] as? String=="dashscope.aliyuncs.com" else{throw Failure(code:"coarse_cloud_scope_missing")}
+                          metadata["asr_destination"] as? String==ModelRoutes.dashScopeHost else{throw Failure(code:"coarse_cloud_scope_missing")}
                     let allEvents=try meeting.events(includeCoarseRefinement:false),hashes=try meeting.transcriptHashes()
                     let events=boundary.map{end in allEvents.filter{($0["end"] as? Double ?? .infinity)<=end}} ?? allEvents
                     let payload=try MeetingCoarseRefinement.prepareRequest(directory:folder,session:session,cacheID:cacheID,events:events,transcriptHashes:hashes)

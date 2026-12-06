@@ -68,6 +68,10 @@ App Server 使用本机 Codex 可用的模型、Skills 与 MCP 配置。Codex �
 
 小满的 Codex 旁听用 GPT-6.1 Terra Medium。用户交办和旁听交出的独立执行任务可用 `codex_work_model` 指定模型，推理强度为 Medium。
 
+所有模型选择集中在一张表里：Python 侧是 `runtime_config.py` 的 `MODEL_ROUTES`，Swift 侧是 `native/RuntimeConfiguration.swift` 的 `ModelRoutes`，两边用同样的用途名（asr、coarse_audio、overview、title、minutes、translation、listener、work），每项是服务方加模型。换模型或换服务方只改这一行；`tests/test_model_routes.py` 检查两边一致。换掉实时转写模型时，把旧模型名留在 `PREVIOUS_ASR_MODELS` / `previousASRModels` 里，旧录音才能继续恢复与续录。
+
+用自己的 Claude Code：在场不查找、不提供、也不默认使用 Claude 登录，设置面板里也没有这个选项。只有用户在自己的 `connectors.json` 里用 `model_routes` 写明某一项走 `claude` 时，`claude_runtime.py` 才通过官方 ACP 适配器 `@agentclientprotocol/claude-agent-acp`，用这台 Mac 上已登录的 `claude` 命令（PATH 里的，或 Claude 桌面版自带的最新一份）运行，计入该用户自己的订阅额度；会清掉 `ANTHROPIC_API_KEY` 等会把调用转到别的账号或按量计费的环境变量。适配器默认在数据目录的 `claude-agent/` 下（`npm install --prefix <数据目录>/claude-agent @agentclientprotocol/claude-agent-acp`），也可以用 `adapter` 指向已装好的一份。每个线程一个进程，线程结束进程就结束；会话不写入 Claude Code 自己的记录。助理工具（meeting_*、say、start_task）经 `claude_tools_mcp.py` 这个本地 MCP 服务回到在场。Claude Code 自带的工具按用途限定：旁听只有读文件、搜索和查网；交办另有写文件和命令行，写文件只能写本轮作品目录，命令行只在用户自己的请求里可用，和 Codex 的沙箱一致，中途不问人。改了 `provider` 要等助理重新连接后生效。
+
 主要实现：`native/MeetingAgentBridge.swift`、`native/MeetingAgentPanel.swift`、`assistant_runtime.py`、`codex_runtime.py`。
 
 ## 概览为何与助理分开
@@ -82,7 +86,7 @@ App Server 使用本机 Codex 可用的模型、Skills 与 MCP 配置。Codex �
 
 ## 翻译、标题与导出纪要
 
-英文转中文和导出纪要直接调用百炼 `qwen-flash`，自动标题调用百炼 `deepseek-v4.1-flash`，都使用应用配置的用户凭据。原文与说话人整理由 `coarse_audio.py` 调用 Qwen 多模态模型。这些处理不经过 Codex App Server。
+英文转中文、导出纪要和自动标题都直接调用百炼 `deepseek-v4.1-flash`（关闭思考），使用应用配置的用户凭据。原文与说话人整理由 `coarse_audio.py` 调用 Qwen 多模态模型。这些处理不经过 Codex App Server。
 
 标题属于已保存的会议，不属于录音进程：每条开始路径（新录音、恢复、继续）都接上标题服务；只有看过整场内容的一次生成才算定稿。崩溃、退出或请求失败留下的空标题和临时标题，在下次读取会议库时按需补上，每份转写内容最多三次模型回答，断网不计次，已定稿和手动命名的标题不会变。这一步才读取凭据，不弹授权，只处理原本已授权云端转写的会议。
 
@@ -124,6 +128,7 @@ Python 回归位于 `tests/`，原生检查位于 `native/checks/`。`scripts/of
 | `agent_bridge` | 既有桥接维护脚本的可选参数：`tunnel_id`、`key_file`（仅路径）、`mcp_server`（脚本路径）；普通本机 MCP 注册不需要。该维护脚本不随公开版导出 |
 | `context_hint` | 追加到助理通用提示后的资料说明，不进入只认本场证据的概览 |
 | `codex_work_model` | 可选，例如 `gpt-6.2-sol`。用于 Codex 交办的新执行任务。使用当前 Codex 客户端已支持的模型，默认 `gpt-6.1-terra` |
+| `model_routes` | 可选，只认 `listener`（旁听）和 `work`（提问与交办）两项，例如 `{ "listener": { "provider": "claude", "model": "sonnet", "adapter": "/绝对路径/claude-agent-acp/dist/index.js" } }`。`provider` 为 `codex` 或 `claude`，`model` 写模型档位而不是版本号。不写时两项都用 Codex。见下文「用自己的 Claude Code」 |
 | `time_zone` | 可选，如 `Asia/Shanghai`。写了以后，在场的时间显示、默认标题和导出都固定按这个时区，不随 Mac 的系统时区变（系统开着自动设置时区时，可能跟着 VPN 跑到国外）；不写就跟系统 |
 
 人员加载器沿用候选接口：每项 `id` 为 `person:` 加 20 位小写十六进制，`name`、`aliases`、`organization`、`role` 和 `evidence`（第一项目根内的绝对文件路径列表）。加载器只返回候选，必须人工选择才能绑定。应用不写人员主本。仅配置人员术语表不启用此模块。

@@ -181,7 +181,7 @@ func localRecordingFixture(base:URL)async throws->[String:Any] {
     try FileManager.default.createDirectory(at:base,withIntermediateDirectories:true)
     var ids:[String]=[];var total=0
     for bundle in ["*microphone*","*system*"] {
-        let raw:[String:Any]=["session":"local-fixture-"+UUID().uuidString,"bundle":bundle,"key":"","confirmed":true,"maxSeconds":3600,"model":"qwen-audio-3.0-asr-flash-streaming","silenceMS":1300,"micEnabled":true,"localOnly":true,"localRecordingConfirmed":true,"userLaunchConfirmed":true]
+        let raw:[String:Any]=["session":"local-fixture-"+UUID().uuidString,"bundle":bundle,"key":"","confirmed":true,"maxSeconds":3600,"model":ModelRoutes.asr.model,"silenceMS":1300,"micEnabled":true,"localOnly":true,"localRecordingConfirmed":true,"userLaunchConfirmed":true]
         let config=try JSONDecoder().decode(Config.self,from:JSONSerialization.data(withJSONObject:raw));let recorder=try LocalRecordingSession(config:config,base:base);ids.append(recorder.id)
         let packet=Data(repeating:0,count:3200)
         let originalStores=recorder.stores
@@ -200,7 +200,7 @@ func localRecordingFixture(base:URL)async throws->[String:Any] {
         var denied=raw;denied["localRecordingConfirmed"]=false;let bad=try JSONDecoder().decode(Config.self,from:JSONSerialization.data(withJSONObject:denied));var rejected=false;do {try bad.validate()}catch{rejected=true};precondition(rejected)
     }
     let recovered=try cachedMeetings(in:base).filter{ids.contains($0.id)};precondition(recovered.count==2 && recovered.allSatisfy{$0.pendingBytes==$0.writtenBytes && !$0.audioCleaned})
-    let first=recovered.first!;let metadata=try first.metadata();let config=Config(session:metadata["session"] as! String,bundle:"*microphone*",key:"",confirmed:true,maxSeconds:90,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:true)
+    let first=recovered.first!;let metadata=try first.metadata();let config=Config(session:metadata["session"] as! String,bundle:"*microphone*",key:"",confirmed:true,maxSeconds:90,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:true)
     var sockets=0;var rejected=false;do {try await resumeCachedMeeting(config:config,id:first.id,base:base,factory:{sockets+=1;return FixtureSocket(fail:false)})}catch{rejected=(error as? Failure)?.code=="local_audio_upload_not_confirmed"};precondition(rejected && sockets==0)
     return ["type":"local_recording_fixture","two_isolated_sessions":true,"mic_and_system_plus_mic_tracks":true,"same_session_pause_resume":true,"paused_audio_excluded":true,"pcm_bytes":total,"recoverable":true,"asr_committed_zero":true,"upload_authorized":false,"unapproved_resume_created_no_socket":true,"no_device_created":true,"cloud_asr":false,"network":false,"keychain":false,"capture":false]
 }

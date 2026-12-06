@@ -32,7 +32,7 @@ private final class MeetingLibraryMouseProbe:NSTableView {
     let base=directory.appendingPathComponent(UUID().uuidString)
     func fixture(_ title:String,_ complete:Bool)throws->CachedMeeting {
         let folder=base.appendingPathComponent(UUID().uuidString);let journal=try RecordingJournal(directory:folder,track:"mic",freeSpace:{1_000_000_000});try journal.enqueue(Data(repeating:0,count:32000),at:0);journal.finish();journal.wait();journal.record(event(folder.lastPathComponent,"历史专属关键词"));journal.wait();if complete {try journal.commit("asr",cursor:journal.bytes());journal.wait()}
-        try JSONSerialization.data(withJSONObject:["session":folder.lastPathComponent,"bundle":"*system*","capture_mode":"local_only","asr_model":"qwen-audio-3.0-asr-flash-streaming","asr_destination":"dashscope.aliyuncs.com"]).write(to:folder.appendingPathComponent("meeting.json"));try MeetingLibraryInfo.saveTitle(title,in:folder)
+        try JSONSerialization.data(withJSONObject:["session":folder.lastPathComponent,"bundle":"*system*","capture_mode":"local_only","asr_model":ModelRoutes.asr.model,"asr_destination":ModelRoutes.dashScopeHost]).write(to:folder.appendingPathComponent("meeting.json"));try MeetingLibraryInfo.saveTitle(title,in:folder)
         return try cachedMeetings(in:base).first{$0.id==folder.lastPathComponent}!
     }
     let old=try fixture("品牌讨论",true),pending=try fixture("待转写会议",false),current=try fixture("当前会议",false)

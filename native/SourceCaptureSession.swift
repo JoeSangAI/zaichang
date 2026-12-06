@@ -795,7 +795,7 @@ func runSourceCaptureSession(config: Config) async throws {
         "session": config.session, "cache_id": cacheID, "bundle": config.bundle,
         "mic_enabled": true, "created_at": Date().timeIntervalSince1970,
         "capture_mode": cloud ? "cloud" : "local_only", "upload_authorized": cloud,
-        "asr_destination": cloud ? "dashscope.aliyuncs.com" : "", "asr_model": config.model,
+        "asr_destination": cloud ? ModelRoutes.dashScopeHost : "", "asr_model": config.model,
         "source_tracking": "per_application", "raw_microphone_track": rawTrack,
         "playback_reference_track": referenceTrack
     ] : existingMetadata
@@ -1225,7 +1225,7 @@ func runSourceCaptureSession(config: Config) async throws {
             sourceMetadata[micTrack] = ["source_id": micTrack, "application_name": "我的麦克风"]
             try persistMetadata()
             emit(["type": "started", "audio_frames_received":true, "session": config.session, "cache_id": cacheID,
-                  "mode": cloud ? "cloud" : "local_only", "destination": cloud ? "dashscope.aliyuncs.com" : "local_device",
+                  "mode": cloud ? "cloud" : "local_only", "destination": cloud ? ModelRoutes.dashScopeHost : "local_device",
                   "capture_origin_uptime": start, "audio_storage": "local_segmented_recoverable",
                   "absolute_clock": clock.absoluteClock(),
                   "source_tracking": true, "raw_microphone_recording": true,

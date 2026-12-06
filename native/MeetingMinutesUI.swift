@@ -216,10 +216,10 @@ private struct DashScopeMeetingMinutesClient {
     let apiKey: String
     func complete(_ input: MeetingMinutesRequest) async throws -> String {
         guard !Credential.offline, !apiKey.isEmpty else { throw Failure(code: "minutes_offline") }
-        let body: [String: Any] = ["model": "qwen-flash", "temperature": 0.1, "stream": false, "enable_thinking": false,
+        let body: [String: Any] = ["model": ModelRoutes.minutes.model, "temperature": 0.1, "stream": false, "enable_thinking": false,
             "response_format": ["type": "json_object"], "max_tokens": 6000,
             "messages": [["role": "system", "content": input.system], ["role": "user", "content": input.input + "\n\n严格遵守 JSON Schema：\n" + (String(data: try JSONSerialization.data(withJSONObject: input.responseSchema, options: [.sortedKeys]), encoding: .utf8) ?? "{}")]]]
-        var request = URLRequest(url: URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")!)
+        var request = URLRequest(url: ModelRoutes.dashScopeChatURL)
         request.httpMethod = "POST"; request.timeoutInterval = 90
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization"); request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)

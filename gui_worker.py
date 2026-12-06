@@ -8,6 +8,7 @@ import signal
 import threading
 import queue
 from collections import deque
+from runtime_config import DASHSCOPE_HOST, accepted_asr_model, model_for
 import time
 from pathlib import Path
 from runtime_config import data_root
@@ -59,7 +60,7 @@ def local_recording_config(request):
     seconds=request.get('local_max_seconds',3600)
     if type(seconds) not in (int,float) or not 0<seconds<=7200 or request.get('key') not in (None,'') or request.get('resume_cache_id') is not None or request.get('identity_snapshot') is not None or request.get('candidate_people') is not None:
         raise ValueError('local_recording_scope_invalid')
-    config=dict(session=str(uuid.uuid4()),bundle=bundle,key='',confirmed=True,maxSeconds=seconds,unlimitedSession=True,model='qwen-audio-3.0-asr-flash-streaming',silenceMS=1300,micEnabled=True,userLaunchConfirmed=True,localOnly=True,localRecordingConfirmed=True,echoModelDirectory=str(Path(__file__).resolve().parent/'native/local-speaker-install/runtime-models'))
+    config=dict(session=str(uuid.uuid4()),bundle=bundle,key='',confirmed=True,maxSeconds=seconds,unlimitedSession=True,model=model_for('asr'),silenceMS=1300,micEnabled=True,userLaunchConfirmed=True,localOnly=True,localRecordingConfirmed=True,echoModelDirectory=str(Path(__file__).resolve().parent/'native/local-speaker-install/runtime-models'))
     return append_capture_config(request,config,local_only=True)
 
 SOURCE_MUTE_CHANNELS=('microphone','computer')
@@ -85,7 +86,7 @@ def append_capture_config(request,config,*,local_only):
     if directory.is_symlink() or not directory.is_dir():raise ValueError('append_capture_scope_invalid')
     metadata=json.loads((directory/'meeting.json').read_text())
     previous_local=metadata.get('capture_mode')=='local_only'
-    if previous_local!=local_only or metadata.get('bundle')!=config['bundle'] or metadata.get('asr_model')!=config['model'] or not isinstance(metadata.get('session'),str) or not metadata['session']:
+    if previous_local!=local_only or metadata.get('bundle')!=config['bundle'] or not accepted_asr_model(metadata.get('asr_model')) or not isinstance(metadata.get('session'),str) or not metadata['session']:
         raise ValueError('append_capture_scope_invalid')
     config.update(session=metadata['session'],appendCaptureCacheID=cache_id)
     return config
@@ -98,17 +99,17 @@ def cloud_session_config(request):
     key=request.get('key')
     if not isinstance(key,str) or not key or '\n' in key or '\r' in key:raise ValueError('cloud_session_scope_invalid')
     root=Path(__file__).resolve().parent
-    config=dict(session=str(uuid.uuid4()),bundle=request['bundle'],key=key,confirmed=True,maxSeconds=7200,unlimitedSession=True,model='qwen-audio-3.0-asr-flash-streaming',silenceMS=1300,micEnabled=True,userLaunchConfirmed=True,cloudSessionConfirmed=True,localSpeakerDirectory=str(root/'native/local-speaker-install/runtime-models'),localEmbeddingModel=str(root/'native/local-embedding-install/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'))
+    config=dict(session=str(uuid.uuid4()),bundle=request['bundle'],key=key,confirmed=True,maxSeconds=7200,unlimitedSession=True,model=model_for('asr'),silenceMS=1300,micEnabled=True,userLaunchConfirmed=True,cloudSessionConfirmed=True,localSpeakerDirectory=str(root/'native/local-speaker-install/runtime-models'),localEmbeddingModel=str(root/'native/local-embedding-install/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx'))
     if request.get('resume_cache_id') is not None:
         cache_id=request['resume_cache_id']
         if not isinstance(cache_id,str) or str(uuid.UUID(cache_id)).lower()!=cache_id.lower():raise ValueError('resume_scope_invalid')
         directory=data_root()/'SessionCache'/cache_id
         if directory.is_symlink() or not directory.is_dir():raise ValueError('resume_scope_invalid')
         metadata=json.loads((directory/'meeting.json').read_text())
-        if metadata.get('bundle')!=request['bundle'] or metadata.get('asr_model')!=config['model'] or not isinstance(metadata.get('session'),str):raise ValueError('resume_scope_invalid')
+        if metadata.get('bundle')!=request['bundle'] or not accepted_asr_model(metadata.get('asr_model')) or not isinstance(metadata.get('session'),str):raise ValueError('resume_scope_invalid')
         local_pending=metadata.get('capture_mode')=='local_only' and metadata.get('upload_authorized') is not True
         if local_pending and request.get('resume_upload_confirmed') is not True:raise ValueError('local_audio_upload_not_confirmed')
-        if not local_pending and (metadata.get('cloud_session_authorized') is not True or metadata.get('asr_destination')!='dashscope.aliyuncs.com'):raise ValueError('resume_scope_invalid')
+        if not local_pending and (metadata.get('cloud_session_authorized') is not True or metadata.get('asr_destination')!=DASHSCOPE_HOST):raise ValueError('resume_scope_invalid')
         tracks=len(transcript_tracks(directory))
         if not 1<=tracks<=1024:raise ValueError('resume_scope_invalid')
         # maxSeconds remains for older helpers; the current native helper uses
@@ -167,7 +168,7 @@ def validate_request(request, prior_audio, prior_wall):
         if directory.is_symlink() or not directory.is_dir():raise ValueError('恢复会话无效')
         metadata=json.loads((directory/'meeting.json').read_text())
         local_pending=metadata.get('capture_mode')=='local_only' and metadata.get('upload_authorized') is not True
-        if metadata.get('bundle')!=bundle or metadata.get('asr_model')!=config['model'] or not isinstance(metadata.get('session'),str) or (metadata.get('asr_destination')!='dashscope.aliyuncs.com' and not (local_pending and request.get('resume_upload_confirmed') is True)):
+        if metadata.get('bundle')!=bundle or not accepted_asr_model(metadata.get('asr_model')) or not isinstance(metadata.get('session'),str) or (metadata.get('asr_destination')!=DASHSCOPE_HOST and not (local_pending and request.get('resume_upload_confirmed') is True)):
             raise ValueError('恢复会话范围变化，需要确认')
         if local_pending:
             if request.get('resume_upload_confirmed') is not True:raise ValueError('local_audio_upload_not_confirmed')

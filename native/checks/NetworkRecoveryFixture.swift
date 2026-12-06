@@ -11,7 +11,7 @@ func networkRecoveryFixture(base:URL)async throws->[String:Any] {
     let start=ProcessInfo.processInfo.systemUptime;let folder=base.appendingPathComponent(UUID().uuidString);let store=try RecordingJournal(directory:folder,track:"mic",freeSpace:{1_000_000_000});let producer=Mailbox(journal:store);let box=Mailbox(journal:store,producer:false)
     let old=Data(repeating:2,count:160000);let tail=Data(repeating:4,count:64000)
     for offset in stride(from:0,to:old.count,by:3200){producer.put(old.subdata(in:offset..<offset+3200),at:start+Double(offset)/32000)};store.wait()
-    let state=NetworkFixtureState();let config=Config(session:"network-long-offline",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:20,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
+    let state=NetworkFixtureState();let config=Config(session:"network-long-offline",bundle:"*microphone*",key:"",confirmed:true,maxSeconds:20,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
     let lane=Lane(track:"mic",config:config,socketFactory:{let (index,online)=state.connection();return FixtureSocket(fail:index==1,offline:index>1 && !online,delay:5_000_000)});await lane.attachJournal(store)
     let consumer=Task {await runJournalASR(lane:lane,box:box,store:store,track:"mic",origin:start,onCacheFailure:{_ in preconditionFailure()},retryDelay:0.001,retryAfterLimit:true,slowRetryDelay:0.01,stopReconnectOnCaptureStop:true)}
     let deadline=ProcessInfo.processInfo.systemUptime+5

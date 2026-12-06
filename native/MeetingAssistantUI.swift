@@ -820,7 +820,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         guard !audioAssetOperationBusy,!resumeBusy,child==nil else{return}
         do {
             let metadata=payload.metadata;let localPending=metadata["capture_mode"] as? String=="local_only" && metadata["upload_authorized"] as? Bool != true;let independent=metadata["cloud_session_authorized"] as? Bool==true || localPending
-            guard let bundle=metadata["bundle"] as? String,["com.tencent.meeting","*microphone*","*system*"].contains(bundle),metadata["asr_model"] as? String=="qwen-audio-3.0-asr-flash-streaming",metadata["asr_destination"] as? String=="dashscope.aliyuncs.com" || localPending else{recoveryDetail?.stringValue="录音信息不完整，暂时无法转写";return}
+            guard let bundle=metadata["bundle"] as? String,["com.tencent.meeting","*microphone*","*system*"].contains(bundle),ModelRoutes.acceptsRecordedASRModel(metadata["asr_model"] as? String),metadata["asr_destination"] as? String==ModelRoutes.dashScopeHost || localPending else{recoveryDetail?.stringValue="录音信息不完整，暂时无法转写";return}
             if localPending && !Credential.offline {let alert=NSAlert();alert.messageText="转写这场录音？";alert.informativeText="录音将上传至云端生成文字。\n\n转写后自动整理文字与发言人，费用按实际用量统计，可随时停止。";alert.addButton(withTitle:"上传并转写");alert.addButton(withTitle:"取消");guard alert.runModal() == .alertFirstButtonReturn else{return}}
             if !Credential.offline && !independent && remainingSeconds()<=0 {recoveryDetail?.stringValue="转写用量已达上限，录音已保留";return}
             // Original cloud sessions retain their confirmed scope; local-only audio needs explicit upload confirmation.
@@ -2344,7 +2344,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
             let session="fixture-"+id
             for (sid,start,end,final) in [("old-final",0.0,1.0,true),("old-partial",1.0,1.5,false)] {store.record(["type":"segment","session":session,"application":"*microphone*","segment_id":sid,"revision":1,"track":"mic","start":start,"end":end,"end_time_known":true,"text":"离线恢复占位文本","final":final,"speaker":["basis":"unknown"]])}
             store.wait();try! store.commit("asr",cursor:32000);store.wait()
-            let meta:[String:Any]=["session":session,"bundle":"*microphone*","asr_destination":"dashscope.aliyuncs.com","asr_model":"qwen-audio-3.0-asr-flash-streaming"]
+            let meta:[String:Any]=["session":session,"bundle":"*microphone*","asr_destination":ModelRoutes.dashScopeHost,"asr_model":ModelRoutes.asr.model]
             try! JSONSerialization.data(withJSONObject:meta).write(to:folder.appendingPathComponent("meeting.json"))
             return try! cachedMeetings(in:base).first{$0.id==id}!
         }

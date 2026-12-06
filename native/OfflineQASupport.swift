@@ -27,7 +27,7 @@ extension Delegate {
         let id=UUID().uuidString;let folder=base.appendingPathComponent(id);let store=try RecordingJournal(directory:folder,track:"mic",freeSpace:{1_000_000_000})
         for index in 0..<50 {try store.enqueue(Data(repeating:0,count:3200),at:100+Double(index)/10)};store.finish();store.wait()
         let session="qa-"+id
-        let metadata:[String:Any]=["session":session,"bundle":"*microphone*","asr_destination":"dashscope.aliyuncs.com","asr_model":"qwen-audio-3.0-asr-flash-streaming","fixture":true,"audio_is_synthetic_silence":true]
+        let metadata:[String:Any]=["session":session,"bundle":"*microphone*","asr_destination":ModelRoutes.dashScopeHost,"asr_model":ModelRoutes.asr.model,"fixture":true,"audio_is_synthetic_silence":true]
         try JSONSerialization.data(withJSONObject:metadata).write(to:folder.appendingPathComponent("meeting.json"),options:.atomic)
         if complete {try store.commit("asr",cursor:store.bytes());store.wait()}
         return CachedMeeting(id:id,directory:folder,date:Date(),writtenBytes:160000,pendingBytes:complete ? 0:160000,occupiedBytes:160000,tracks:["mic"],audioCleaned:false,warning:false,retiredBytes:0)

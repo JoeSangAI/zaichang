@@ -14,6 +14,39 @@ def data_root(environment=None):
     return Path.home() / 'Library/Application Support/ZaichangStandalone'
 
 
+# Every model 在场 calls, one line per job: swapping a model or vendor is an edit here (and in
+# native/RuntimeConfiguration.swift, which carries the same lanes for the Swift side).
+DASHSCOPE_HOST = 'dashscope.aliyuncs.com'
+DASHSCOPE_CHAT_URL = f'https://{DASHSCOPE_HOST}/compatible-mode/v1/chat/completions'
+MODEL_ROUTES = {
+    'asr':          {'provider': 'dashscope', 'model': 'qwen-audio-3.0-asr-flash-streaming'},
+    'coarse_audio': {'provider': 'dashscope', 'model': 'qwen3.8-omni-flash'},
+    'overview':     {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
+    'title':        {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
+    'minutes':      {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
+    'translation':  {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
+    'listener':     {'provider': 'codex', 'model': 'gpt-6.1-terra'},
+    'work':         {'provider': 'codex', 'model': 'gpt-6.1-terra'},
+}
+# Recordings remember the ASR model they were made with. Every model ever used for live ASR stays listed so
+# recordings made under it still recover and resume after the asr lane changes.
+PREVIOUS_ASR_MODELS = ('qwen-audio-3.0-asr-flash-streaming',)
+
+
+# Only the assistant's lanes can be changed by the user, and only between the agents that can run them.
+# Claude is never picked by 在场 itself: it runs only when the user's own connectors.json names it.
+ASSISTANT_LANES = ('listener', 'work')
+ASSISTANT_PROVIDERS = ('codex', 'claude')
+
+
+def model_for(lane):
+    return MODEL_ROUTES[lane]['model']
+
+
+def accepted_asr_model(value):
+    return value == model_for('asr') or value in PREVIOUS_ASR_MODELS
+
+
 DEFAULT_ASSISTANT_NAME = '小满'
 
 
@@ -88,6 +121,22 @@ def connectors():
     work_model = value.get('codex_work_model')
     if isinstance(work_model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', work_model):
         result['codex_work_model'] = work_model
+    routes = value.get('model_routes')
+    if isinstance(routes, dict):
+        chosen = {}
+        for lane in ASSISTANT_LANES:
+            route = routes.get(lane)
+            if not isinstance(route, dict) or route.get('provider') not in ASSISTANT_PROVIDERS:
+                continue
+            model = route.get('model')
+            if not (isinstance(model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', model)):
+                continue
+            entry = {'provider': route['provider'], 'model': model}
+            if route['provider'] == 'claude' and (adapter := path_value(route.get('adapter'))):
+                entry['adapter'] = adapter
+            chosen[lane] = entry
+        if chosen:
+            result['model_routes'] = chosen
     archive = value.get('archive')
     if isinstance(archive, dict) and isinstance(archive.get('url'), str) and isinstance(archive.get('app_id'), str):
         try:
@@ -120,3 +169,16 @@ def context_guidance():
     if config.get('context_hint'):
         lines.append(config['context_hint'])
     return ('\n\n用户配置的资料指引：\n' + '\n'.join(lines)) if lines else ''
+
+
+def assistant_route(lane, config=None):
+    """The listener or work lane: the user's own model_routes entry, else the built-in one.
+    An older `codex_work_model` still names the work model while work stays on Codex."""
+    config = connectors() if config is None else config
+    route = config.get('model_routes', {}).get(lane)
+    if route:
+        return dict(route)
+    route = dict(MODEL_ROUTES[lane])
+    if lane == 'work' and route['provider'] == 'codex' and config.get('codex_work_model'):
+        route['model'] = config['codex_work_model']
+    return route

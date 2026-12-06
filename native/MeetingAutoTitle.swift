@@ -292,7 +292,7 @@ extension MeetingTitleProvider {
 
 struct DashScopeMeetingTitleProvider: MeetingTitleProvider {
     let apiKey: String
-    private let endpoint = URL(string: "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")!
+    private let endpoint = ModelRoutes.dashScopeChatURL
 
     func title(for transcript: String) async throws -> String { try await title(for: transcript, context: .empty) }
 
@@ -322,7 +322,7 @@ struct DashScopeMeetingTitleProvider: MeetingTitleProvider {
     // standard spelling. When several brands belong to a single client,
     // the client is the subject of the title.
     static func requestBody(transcript: String, context: MeetingTitleContext = .empty) -> [String: Any] {
-        ["model": "deepseek-v4.1-flash", "stream": false, "temperature": 0.1, "max_tokens": 200,
+        ["model": ModelRoutes.title.model, "stream": false, "temperature": 0.1, "max_tokens": 200,
          "enable_thinking": false, "response_format": ["type": "json_object"],
          "messages": [
             ["role": "system", "content": """

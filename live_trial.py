@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from dual_track import DualTrack
 from fee_meter import FeeMeter
+from runtime_config import DASHSCOPE_HOST, model_for
 
 NATIVE = Path(__file__).parent / 'native/build/会议采集测试.app/Contents/MacOS/MeetingCapture'
 RATE = 0.00033
@@ -129,7 +130,7 @@ def trial_config(bundle, key, seconds=REMAINING_SECONDS, silence=1300):
         raise ValueError('ASR估算超过1元')
     return {'session': str(uuid.uuid4()), 'bundle': bundle, 'key': key,
             'confirmed': True, 'maxSeconds': seconds,
-            'model': 'qwen-audio-3.0-asr-flash-streaming', 'silenceMS': silence}
+            'model': model_for('asr'), 'silenceMS': silence}
 
 
 class TrialDeadline:
@@ -260,7 +261,7 @@ def main():
         parser.error('超出本次累计8分钟／1元范围；不会重试或延长。')
     preview = trial_config(args.bundle, 'placeholder-not-a-key', args.seconds, args.silence_ms)
     print(f"仅采集：{args.bundle}应用输出＋麦克风；请佩戴耳机。")
-    print(f"发送：阿里云百炼北京dashscope.aliyuncs.com；Qwen3.0流式ASR；最多{args.seconds}秒。")
+    print(f"发送：阿里云百炼北京{DASHSCOPE_HOST}；Qwen3.0流式ASR；最多{args.seconds}秒。")
     print(f"两轨ASR估算≤{args.seconds*2*RATE:.4f}元；预算1元，不自动充值或重试。")
     print(f"累计已用{previous_wall:.1f}秒、ASR估算{previous_audio*RATE:.4f}元；本次上限{args.seconds}秒，累计原8分钟范围内。")
     print('音频只在有界内存；转写只在当前进程／终端，不默认保存；Ctrl-C停止。')

@@ -198,7 +198,7 @@ func captureSafetyChecks(directory:URL) async throws->[String:Any] {
     checks.append("journal_detects_periodic_short_audio_deficits_preserves_prefix_and_accepts_valid_rates_and_source_absence")
     _=try applicationTapFormatRegression()
     checks.append("aggregate_input_rate_prevents_periodic_two_thirds_padding_and_clock_change_is_rejected")
-    var unlimited=Config(session:"unlimited-fixture",bundle:"*microphone*",key:"synthetic",confirmed:true,maxSeconds:7200,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:true)
+    var unlimited=Config(session:"unlimited-fixture",bundle:"*microphone*",key:"synthetic",confirmed:true,maxSeconds:7200,model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:true)
     unlimited.cloudSessionConfirmed=true;unlimited.unlimitedSession=true
     try unlimited.validate()
     var unapproved=unlimited;unapproved.cloudSessionConfirmed=false
@@ -350,7 +350,7 @@ func captureSafetyChecks(directory:URL) async throws->[String:Any] {
     checks.append("full_nonblocking_ack_socket_falls_back_to_complete_stdout_event")
 
     let config=Config(session:"capture-safety",bundle:"*system*",key:"fixture-key",confirmed:true,
-                      maxSeconds:450,model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,
+                      maxSeconds:450,model:ModelRoutes.asr.model,silenceMS:1300,
                       micEnabled:true,localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:true)
 
     recordingFinishHandler(SIGWINCH)
@@ -696,7 +696,7 @@ func captureSafetyChecks(directory:URL) async throws->[String:Any] {
         let cache=directory.appendingPathComponent(cacheID)
         let routeChangePause=CaptureInputDeviceChangePause()
         try FileManager.default.createDirectory(at:cache,withIntermediateDirectories:true)
-        try JSONSerialization.data(withJSONObject:["session":session,"cache_id":cacheID,"bundle":"*system*","capture_mode":"cloud","asr_destination":"dashscope.aliyuncs.com"])
+        try JSONSerialization.data(withJSONObject:["session":session,"cache_id":cacheID,"bundle":"*system*","capture_mode":"cloud","asr_destination":ModelRoutes.dashScopeHost])
             .write(to:cache.appendingPathComponent("meeting.json"))
         var uptime=500.0
         let clock=CaptureBudgetClock(wallTime:{10_000+uptime},uptime:{uptime})

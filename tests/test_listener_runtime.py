@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 from assistant_runtime import AssistantRuntime, AssistantStore
 from codex_runtime import CodexRuntime, RuntimeErrorCode
+from runtime_config import model_for
 from tests.test_assistant_runtime import FakeAppServer, fake_members
 
 
@@ -203,7 +204,7 @@ class ListenerTests(ListenerHarness):
         options=self.fake.threads[row['thread_id']]
         self.assertEqual((options['model'], options['effort']), ('gpt-6.2-sol', 'medium'))
         listening=self.fake.threads[listener['thread_id']]
-        self.assertEqual((listening['model'], listening['effort']), ('gpt-6.1-terra', 'medium'))
+        self.assertEqual((listening['model'], listening['effort']), (model_for('listener'), 'medium'))
         self.assertIn('这个线程只负责把它答好', options['developer_instructions'])
         await self.context('paused')
         await self.answer(row, self.speech)

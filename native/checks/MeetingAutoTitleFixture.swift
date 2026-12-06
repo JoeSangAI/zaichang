@@ -236,7 +236,7 @@ private struct GroundedTermTitleProvider:MeetingTitleProvider {
         try journal.enqueue(Data(repeating:0,count:3200),at:0)
         journal.record(["type":"segment","session":name,"segment_id":name,"source_id":"mic","track":"mic","epoch":"owed","revision":1,"start":0.0,"end":3.0,"final":true,"text":"这场合成会议讨论产品人物标注、名称保存和下一轮验收计划。","speaker":["basis":"unknown"]])
         journal.finish();journal.wait()
-        var meta:[String:Any]=["session":name,"cache_id":id,"bundle":"*microphone*","asr_destination":"dashscope.aliyuncs.com"]
+        var meta:[String:Any]=["session":name,"cache_id":id,"bundle":"*microphone*","asr_destination":ModelRoutes.dashScopeHost]
         if local {meta["capture_mode"]="local_only"}
         try JSONSerialization.data(withJSONObject:meta).write(to:folder.appendingPathComponent("meeting.json"))
         if let sidecar {try JSONSerialization.data(withJSONObject:sidecar.merging(["schema":2,"session":name,"cache_id":id],uniquingKeysWith:{$1})).write(to:folder.appendingPathComponent("display-info.json"))}

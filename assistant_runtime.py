@@ -1,6 +1,6 @@
 """Local meeting history, incremental overview, and one ephemeral assistant per workspace."""
 from __future__ import annotations
-from runtime_config import assistant_name, connectors, context_guidance
+from runtime_config import DASHSCOPE_CHAT_URL, DASHSCOPE_HOST, assistant_name, assistant_route, connectors, context_guidance, model_for
 
 import argparse
 import asyncio
@@ -21,7 +21,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from codex_runtime import CodexPool, CodexRuntime, RuntimeErrorCode, process_headroom
+from claude_runtime import ClaudeAcpRuntime
+from codex_runtime import CodexPool, CodexRuntime, LanePools, RuntimeErrorCode, process_headroom
 
 
 def overview_evidence_eligible(segment: dict) -> bool:
@@ -127,9 +128,9 @@ def _speech_line(segment: dict) -> str:
 OVERVIEW_INTERVAL_SECONDS = 180
 # Overview is one JSON completion with no tools: it needs no Codex process and no ChatGPT account.
 # DeepSeek on Bailian, same key as transcription: qwen-flash took suggestions for decisions.
-OVERVIEW_MODEL = "deepseek-v4.1-flash"
-OVERVIEW_API_HOST = "dashscope.aliyuncs.com"
-OVERVIEW_API_URL = f"https://{OVERVIEW_API_HOST}/compatible-mode/v1/chat/completions"
+OVERVIEW_MODEL = model_for("overview")
+OVERVIEW_API_HOST = DASHSCOPE_HOST
+OVERVIEW_API_URL = DASHSCOPE_CHAT_URL
 OVERVIEW_DEADLINE_SECONDS = 60
 OVERVIEW_MAX_TOKENS = 6000
 # Failures of the network or the service, not of this overview: try again next interval.
@@ -265,6 +266,11 @@ def _now() -> float:
 TERMINAL_STATUSES = ("completed", "failed", "interrupted")
 
 
+def _claude_setup_text() -> str:
+    return (f"{assistant_name()}按你的设置用 Claude Code 旁听：这台 Mac 上要有已登录的 claude 命令（终端里运行 claude auth login）"
+            "和 connectors.json 里写明的 ACP 适配器。提问、概览、转写和纪要不受影响。")
+
+
 def _codex_setup_text() -> str:
     return f"{assistant_name()}的旁听要先连接 Codex（设置里的「连接 Codex」）。提问、概览、转写和纪要不受影响。"
 
@@ -385,6 +391,7 @@ class AssistantRuntime:
     def __init__(self, store: AssistantStore, cwd: str | Path, *, offline: bool = False,
                  output_root: str | Path | None = None,
                  runtime_factory: Callable[..., CodexRuntime] = CodexRuntime,
+                 claude_factory: Callable[..., ClaudeAcpRuntime] = ClaudeAcpRuntime,
                  emit: Callable[[dict], Awaitable[None]] | None = None,
                  clock: Callable[[], float] = _now,
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -398,6 +405,7 @@ class AssistantRuntime:
         self.output_root = Path(output_root) if output_root is not None else Path.home() / "Desktop" / "AI output"
         self.offline = offline
         self.runtime_factory = runtime_factory
+        self.claude_factory = claude_factory
         self.runtime: CodexRuntime | None = None
         self.runtime_threads: set[str] = set()
         self.runtime_status = "offline" if offline else "starting"
@@ -675,19 +683,31 @@ class AssistantRuntime:
                 self.runtime = None
                 self.runtime_threads.clear()
                 self.runtime_status, self.runtime_message = "unavailable", "Codex 连接已断开，正在重连"
-            candidate = CodexPool(lambda **options: self.runtime_factory(**options), on_request=self._on_server_request)
+            routes = {lane: assistant_route(lane, connectors()) for lane in ("listener", "work")}
+            pools = {}
+            for provider in dict.fromkeys(route["provider"] for route in routes.values()):
+                if provider == "claude":
+                    # Only ever reached from the user's own model_routes; one Claude route names the adapter for both.
+                    claude = next(r for r in routes.values() if r["provider"] == "claude")
+                    factory = lambda claude=claude, **options: self.claude_factory(
+                        model=claude["model"], adapter=claude.get("adapter"), **options)
+                else:
+                    factory = lambda **options: self.runtime_factory(**options)
+                pools[provider] = CodexPool(factory, on_request=self._on_server_request)
+            candidate = LanePools(pools, routes)
             try:
                 await candidate.start()
                 self.runtime = candidate
                 self.runtime_threads = set()
-                self.runtime_status, self.runtime_message = "ready", "Codex 已连接"
+                self.runtime_status, self.runtime_message = "ready", f"{self._agent_label()} 已连接"
             except Exception as exc:
                 self.runtime = None
                 code = exc.code if isinstance(exc, RuntimeErrorCode) else "runtime_unavailable"
-                needs_setup = code == "codex_not_installed" or "auth" in code.lower() or "login" in code.lower()
+                needs_setup = code in ("codex_not_installed", "claude_not_installed") or "auth" in code.lower() or "login" in code.lower()
                 self.runtime_status = "auth_required" if needs_setup else "unavailable"
                 self.runtime_retry_at = time.monotonic() + 60
-                self.runtime_message = (_codex_setup_text() if needs_setup
+                claude_lane = "claude" in pools
+                self.runtime_message = ((_claude_setup_text() if claude_lane else _codex_setup_text()) if needs_setup
                                         else _failure_text(code) if code == "machine_process_limit" else code)
 
     async def list_workspaces(self) -> dict:
@@ -1376,7 +1396,7 @@ class AssistantRuntime:
         if down == (self.link_down_since is not None) or self.runtime_status not in ("ready", "unavailable"):
             return
         self.link_down_since = self.clock() if down else None
-        self.runtime_status, self.runtime_message = ("unavailable", LINK_DOWN_MESSAGE) if down else ("ready", "Codex 已连接")
+        self.runtime_status, self.runtime_message = ("unavailable", LINK_DOWN_MESSAGE) if down else ("ready", f"{self._agent_label()} 已连接")
         logging.getLogger(__name__).warning("zaichang-model-link %s", "down" if down else "up")
         for workspace_id in list(self.contexts):
             await self._snapshot(workspace_id)
@@ -1449,8 +1469,8 @@ class AssistantRuntime:
         try:
             thread_id = row["thread_id"]
             if fresh:
-                model, effort = 'gpt-6.1-terra', 'medium'
-                result = await self.runtime.start_thread(self.cwd, ephemeral=True, sandbox="read-only", approval_policy="never",
+                model, effort = self._route('listener')['model'], 'medium'
+                result = await self.runtime.start_thread(self.cwd, lane="listener", ephemeral=True, sandbox="read-only", approval_policy="never",
                     dynamic_tools=self._dynamic_tools(), model=model, effort=effort,
                     developer_instructions=self._listener_prompt())
                 thread_id = result["thread"]["id"]
@@ -1644,10 +1664,22 @@ class AssistantRuntime:
             await self._snapshot(workspace_id)
 
     def _request_thread(self) -> dict:
-        model = connectors().get('codex_work_model', 'gpt-6.1-terra')
-        return dict(ephemeral=True, sandbox="read-only", approval_policy="never",
+        model = self._route('work')['model']
+        return dict(lane="work", ephemeral=True, sandbox="read-only", approval_policy="never",
                     dynamic_tools=self._dynamic_tools(work=True), model=model, effort='medium',
                     developer_instructions=self._request_prompt())
+
+    def _route(self, lane) -> dict:
+        """The lane's model now; its provider as when this connection started (a new one applies on reconnect)."""
+        route = assistant_route(lane, connectors())
+        runtime_routes = getattr(self.runtime, "routes", None)
+        if runtime_routes and runtime_routes[lane]["provider"] != route["provider"]:
+            route = dict(runtime_routes[lane])
+        return route
+
+    def _agent_label(self) -> str:
+        providers = set(getattr(self.runtime, "lanes", {}).values()) or {"codex"}
+        return " / ".join(sorted({"codex": "Codex", "claude": "Claude Code"}[p] for p in providers))
 
     def _executing(self, task_id):
         return self.turn_modes.get(task_id) == "work"

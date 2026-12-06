@@ -154,3 +154,27 @@ enum AssistantProfile {
         name=value;NotificationCenter.default.post(name:changed,object:nil)
     }
 }
+
+/// Every model 在场 calls, one line per job: swapping a model or vendor is an edit here (and in
+/// runtime_config.py, which carries the same lanes for the Python side).
+enum ModelRoutes {
+    struct Route:Equatable {let provider:String;let model:String}
+    static let dashScopeHost="dashscope.aliyuncs.com"
+    static let dashScopeChatURL=URL(string:"https://\(dashScopeHost)/compatible-mode/v1/chat/completions")!
+    static let dashScopeRealtimeURL=URL(string:"wss://\(dashScopeHost)/api-ws/v1/inference/")!
+    static let asr=Route(provider:"dashscope",model:"qwen-audio-3.0-asr-flash-streaming")
+    static let coarseAudio=Route(provider:"dashscope",model:"qwen3.8-omni-flash")
+    static let overview=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
+    static let title=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
+    static let minutes=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
+    static let translation=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
+    static let listener=Route(provider:"codex",model:"gpt-6.1-terra")
+    static let work=Route(provider:"codex",model:"gpt-6.1-terra")
+    /// Recordings remember the ASR model they were made with. Every model ever used for live ASR stays listed so
+    /// recordings made under it still recover and resume after the asr lane changes.
+    static let previousASRModels:Set<String>=["qwen-audio-3.0-asr-flash-streaming"]
+    static func acceptsRecordedASRModel(_ value:String?)->Bool {
+        guard let value else{return false}
+        return value==asr.model || previousASRModels.contains(value)
+    }
+}

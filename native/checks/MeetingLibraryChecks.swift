@@ -176,7 +176,7 @@ private final class MeetingLibraryExportGate {
     try check(app.phase.phase == .recording && app.meetingTitle=="本场统一新名称" && (try Data(contentsOf:failureItem.directory.appendingPathComponent("mic-000000.pcm")))==rawBefore,"active_rename_preserves_recording_pcm_and_updates_only_after_save")
     try check((try MeetingDisplayInfoStore.load(in:failureItem.directory))?.provenance == .manual,"manual_rename_prevents_late_automatic_title_overwrite")
     let local=try fixture("仅录音测试"),localSession=try local.metadata()["session"] as! String
-    try json(["session":localSession,"cache_id":local.id,"bundle":"*microphone*","capture_mode":"local_only","asr_model":"qwen-audio-3.0-asr-flash-streaming","asr_destination":"dashscope.aliyuncs.com"],local.directory.appendingPathComponent("meeting.json"))
+    try json(["session":localSession,"cache_id":local.id,"bundle":"*microphone*","capture_mode":"local_only","asr_model":ModelRoutes.asr.model,"asr_destination":ModelRoutes.dashScopeHost],local.directory.appendingPathComponent("meeting.json"))
     try fm.removeItem(at:local.directory.appendingPathComponent("mic-transcript.jsonl"));try await selectManaged(local)
     try check(management.title(.rename)=="重命名会议" && management.title(.renameAudio)=="重命名录音" && management.title(.transcribe)=="转写录音","local_only_has_distinct_meeting_and_audio_rename_actions")
     try check(!management.enabled(.transcribe) && !management.enabled(.transcriptFolder),"other_live_recording_blocks_transcribe_and_no_text_has_no_folder")

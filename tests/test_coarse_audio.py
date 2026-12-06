@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import coarse_audio as coarse
+from runtime_config import model_for
 
 
 class FakeResponse:
@@ -107,7 +108,7 @@ class CoarseAudioTests(unittest.TestCase):
         self.assertEqual(request.full_url, coarse.API_URL)
         self.assertEqual(request.get_header("Host"), coarse.API_HOST)
         self.assertEqual(request.get_header("Authorization"), "Bearer secret-key")
-        self.assertEqual(body["model"], "qwen3.8-omni-flash")
+        self.assertEqual(body["model"], model_for("coarse_audio"))
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertFalse(body["stream"])
         self.assertEqual(body["messages"][0]["role"], "system")

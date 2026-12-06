@@ -25,7 +25,7 @@ APP = WORK / "在场.app"
 HELPER_SOURCE = QA_APP / "Contents/Helpers/会议采集离线QA.app"
 HELPER_RELATIVE = Path("Contents/Resources/Runtime/native/nightly-build/会议采集候选.app")
 PYTHON_MODULES = (
-    "adapter.py", "assistant_runtime.py", "codex_runtime.py", "audio_sources.py",
+    "adapter.py", "assistant_runtime.py", "codex_runtime.py", "claude_runtime.py", "claude_tools_mcp.py", "audio_sources.py",
     "capture_supervisor.py", "coarse_audio.py", "dual_track.py", "fee_meter.py",
     "gui_worker.py", "identity_bridge.py", "identity_control.py", "identity_session.py",
     "live_trial.py", "meeting_context.py", "model_standby.py", "public_audio_trial.py",

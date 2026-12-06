@@ -42,7 +42,7 @@ func sourcePipelineFixture(directory:URL) async throws->[String:Any] {
     try raw.enqueue(frame,at:100);try reference.enqueue(frame,at:100);raw.finish();reference.finish();raw.wait();reference.wait()
     let event:[String:Any]=["type":"segment","session":"source-fixture","segment_id":"s","track":track,"source_id":track,"bundle_id":bundle,"application_name":"腾讯会议","epoch":"e","revision":1,"start":0.6,"end":0.7,"end_time_known":true,"text":"来源原文完整。","final":true,"speaker":["basis":"anonymous_cluster","cluster_id":0,"source_id":track,"epoch":"e"]]
     store.record(event);store.commitAfterTranscript(store.bytes());store.wait()
-    let metadata:[String:Any]=["session":"source-fixture","bundle":"*system*","asr_model":"qwen-audio-3.0-asr-flash-streaming","created_at":Date().timeIntervalSince1970,"recording_elapsed_seconds":4.7,"audio_sources":[["source_id":track,"bundle_id":bundle,"application_name":"腾讯会议"]]]
+    let metadata:[String:Any]=["session":"source-fixture","bundle":"*system*","asr_model":ModelRoutes.asr.model,"created_at":Date().timeIntervalSince1970,"recording_elapsed_seconds":4.7,"audio_sources":[["source_id":track,"bundle_id":bundle,"application_name":"腾讯会议"]]]
     try JSONSerialization.data(withJSONObject:metadata).write(to:cache.appendingPathComponent("meeting.json"))
     let cached=try cachedMeetings(in:directory).first{$0.id==id}!
     precondition(cached.tracks==[track] && cached.pendingBytes==0 && cached.writtenBytes==22400 && cached.durationSeconds==4.7)
@@ -137,7 +137,7 @@ func sourcePipelineFixture(directory:URL) async throws->[String:Any] {
         pair.1.wait()
     }
     let generationMetadata:[String:Any]=["session":"generation-fixture","bundle":"*system*",
-        "asr_model":"qwen-audio-3.0-asr-flash-streaming","created_at":Date().timeIntervalSince1970,
+        "asr_model":ModelRoutes.asr.model,"created_at":Date().timeIntervalSince1970,
         "capture_origin_uptime":500,"audio_sources":sourceRows]
     try JSONSerialization.data(withJSONObject:generationMetadata).write(to:generationCache.appendingPathComponent("meeting.json"))
     let generationMeeting=try cachedMeetings(in:directory).first{$0.id==generationCache.lastPathComponent}!
@@ -153,7 +153,7 @@ func sourcePipelineFixture(directory:URL) async throws->[String:Any] {
     // base and a shared ceiling; completed generations create no ASR socket.
     try firstStore.commit("asr",cursor:firstStore.bytes());firstStore.wait()
     var replayConfig=Config(session:"generation-fixture",bundle:"*system*",key:"",confirmed:true,maxSeconds:1,
-        model:"qwen-audio-3.0-asr-flash-streaming",silenceMS:1300,micEnabled:true,
+        model:ModelRoutes.asr.model,silenceMS:1300,micEnabled:true,
         localSpeakerDirectory:nil,localEmbeddingModel:nil,userLaunchConfirmed:nil)
     replayConfig.remainingUploadSeconds=1
     let replaySockets=NetworkFixtureState()

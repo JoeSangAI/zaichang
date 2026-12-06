@@ -437,3 +437,78 @@ class CodexPool:
         self.members.clear()
         await self.discard_spare()
         await asyncio.gather(*(member.close() for member in members), return_exceptions=True)
+
+
+class LanePools:
+    """The assistant's lanes (listener, work) each on its own agent's pool, by the lane's provider.
+
+    Offers CodexPool's surface: a new thread goes to its lane's pool, everything after that to the
+    pool that holds the thread. Claude's pool is told the lane, so it can limit Claude Code's own tools.
+    """
+
+    def __init__(self, pools: dict[str, CodexPool], routes: dict[str, dict]):
+        self.pools = pools
+        self.routes = routes  # as they were when this connection started; a changed provider applies on the next one
+        self.lanes = {lane: route["provider"] for lane, route in routes.items()}
+
+    @property
+    def closed(self) -> bool:
+        return any(pool.closed for pool in self.pools.values())
+
+    @property
+    def failure(self) -> str | None:
+        return next((pool.failure for pool in self.pools.values() if pool.failure), None)
+
+    async def start(self):
+        started = []
+        try:
+            for pool in self.pools.values():
+                await pool.start()
+                started.append(pool)
+        except BaseException:
+            await asyncio.gather(*(pool.close() for pool in started), return_exceptions=True)
+            raise
+
+    def threads(self) -> set[str]:
+        return set().union(*(pool.threads() for pool in self.pools.values()))
+
+    def _for_lane(self, lane: str, options: dict) -> CodexPool:
+        provider = self.lanes[lane]
+        if provider == "claude":
+            options["lane"] = lane
+        return self.pools[provider]
+
+    def _holding(self, thread_id: str) -> CodexPool:
+        for pool in self.pools.values():
+            if thread_id in pool.members:
+                return pool
+        raise RuntimeErrorCode("thread_not_found")
+
+    async def start_thread(self, cwd: str, *, lane: str = "work", **options) -> dict:
+        return await self._for_lane(lane, options).start_thread(cwd, **options)
+
+    async def warm(self, cwd: str, *, lane: str = "work", **options):
+        return await self._for_lane(lane, options).warm(cwd, **options)
+
+    async def discard_spare(self):
+        for pool in self.pools.values():
+            await pool.discard_spare()
+
+    async def release(self, thread_id: str):
+        for pool in self.pools.values():
+            await pool.release(thread_id)
+
+    async def start_turn(self, thread_id: str, text: str, **options):
+        return await self._holding(thread_id).start_turn(thread_id, text, **options)
+
+    async def event(self, thread_id: str, *, timeout: float = 120):
+        return await self._holding(thread_id).event(thread_id, timeout=timeout)
+
+    async def steer(self, thread_id: str, turn_id: str, text: str):
+        return await self._holding(thread_id).steer(thread_id, turn_id, text)
+
+    async def interrupt(self, thread_id: str, turn_id: str):
+        return await self._holding(thread_id).interrupt(thread_id, turn_id)
+
+    async def close(self):
+        await asyncio.gather(*(pool.close() for pool in self.pools.values()), return_exceptions=True)
