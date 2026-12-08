@@ -65,6 +65,23 @@ final class MeetingContextStore {
         sqlite3_bind_text(statement,1,session,-1,transient)
         return sqlite3_step(statement)==SQLITE_ROW ? Int(sqlite3_column_int64(statement,0)):0
     }
+    /// Saved meetings whose last rebuild stopped part way (marked interrupted, or still flagged as updating by a
+    /// writer that is gone), as their cache ids. Deleted and recording meetings are left out.
+    func unfinishedRebuildCacheIDs()throws->[String] {
+        var statement:OpaquePointer?
+        guard sqlite3_prepare_v2(db,"SELECT metadata FROM meetings WHERE session NOT IN (SELECT session FROM deleted_meetings)",-1,&statement,nil)==SQLITE_OK else{throw Failure(code:"context_unfinished_read_failed")}
+        defer {sqlite3_finalize(statement)}
+        var ids:[String]=[]
+        while sqlite3_step(statement)==SQLITE_ROW {
+            guard let text=sqlite3_column_text(statement,0),
+                  let value=(try? JSONSerialization.jsonObject(with:Data(String(cString:text).utf8))) as? [String:Any],
+                  value["projection_interrupted"] as? Bool==true || value["projection_updating"] as? Bool==true,
+                  !["connecting","recording","paused","stopping"].contains(value["phase"] as? String ?? ""),
+                  let id=value["cache_id"] as? String,UUID(uuidString:id) != nil else{continue}
+            ids.append(id)
+        }
+        return ids
+    }
     /// Reconcile durable cache recovery into an already-published saved meeting.
     /// This metadata-only transaction never activates the meeting or touches turns.
     func reconcileRecordingRecovery(session:String,cacheID:String,transcriptionComplete:Bool,recovery:[String:Any])throws->Bool {
@@ -243,6 +260,16 @@ final class MeetingContextPublisher {
             }
         }
         return observed
+    }
+    /// Cache ids of saved meetings whose rebuild never finished, read on the publisher queue after pending
+    /// writes, answered on the main queue. Empty when the store cannot be read.
+    func unfinishedRebuildCacheIDs(_ completion:@escaping(Set<String>)->Void) {
+        queue.async{[weak self] in
+            guard let self else{return}
+            self.drain()
+            let ids=Set((try? self.store?.unfinishedRebuildCacheIDs()) ?? [])
+            DispatchQueue.main.async{completion(ids)}
+        }
     }
     func finishProjection(session:String) {
         lock.lock();defer{lock.unlock()}

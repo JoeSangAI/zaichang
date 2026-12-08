@@ -409,6 +409,7 @@ extension Delegate {
             if selectRecent,!self.recordingBusy,self.currentCacheID==nil,let first=items.first {self.openLibraryMeeting(first)}
             self.requestSelectedLibraryParticipantSummary()
             self.reconcileOwedTitles(items)
+            self.unfinishedRebuildTried=[];self.rebuildUnfinishedMeetings()
         case .failure(let error):self.libraryStatus.stringValue=cacheFailureMessage(error);self.libraryRetryButton.isHidden=false
         }}
     }
@@ -574,16 +575,53 @@ extension Delegate {
         retiringReaders.append((reader,historyReaderShell,Date().addingTimeInterval(120)))
         reader.scheduleTranscriptRender();DispatchQueue.main.async{[weak self] in self?.settleRetiringReaders()}
     }
+    /// A saved meeting whose rebuild was given up (view left past its deadline, quit or crash) stays unfinished for
+    /// every other reader (archive snapshots refuse it) until a view rebuilds it, and nobody may open it again. While
+    /// nothing is being recorded the app rebuilds such meetings itself, one at a time, in the same hidden view a left
+    /// meeting finishes in. Each is tried once per library load; one that still does not finish keeps its mark.
+    func rebuildUnfinishedMeetings() {
+        guard !isHistoryReader,!recordingBusy,retiringReaders.isEmpty,!unfinishedRebuildBusy,let publisher=contextPublisher else{return}
+        unfinishedRebuildBusy=true
+        publisher.unfinishedRebuildCacheIDs{[weak self] ids in
+            guard let self else{return}
+            let shown=Set([self.currentCacheID,self.historyReader?.currentCacheID].compactMap{$0})
+            guard !self.recordingBusy,self.retiringReaders.isEmpty,
+                  let item=self.recoveries.first(where:{ids.contains($0.id) && !shown.contains($0.id) && !self.unfinishedRebuildTried.contains($0.id)}) else{self.unfinishedRebuildBusy=false;return}
+            self.unfinishedRebuildTried.insert(item.id)
+            NSLog("zaichang-rebuild: unfinished meeting %@ rebuilding",item.id)
+            self.unfinishedRebuildJob.run(work:{try RecoveryPayload(item)}){[weak self] result in
+                guard let self else{return}
+                self.unfinishedRebuildBusy=false
+                guard case .success(let payload)=result,!self.recordingBusy,self.retiringReaders.isEmpty,
+                      self.historyReader?.currentCacheID != item.id,self.currentCacheID != item.id else{self.rebuildUnfinishedMeetings();return}
+                do {
+                    let reader=Delegate();reader.previewRenderOnly=true;reader.isHistoryReader=true;reader.workspaceOwner=self
+                    reader.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification));reader.recoveryRootOverride=self.recoveryBase()
+                    try reader.applyRecovery(item,payload:payload);reader.meetingTitle=item.displayTitle
+                    if let session=reader.activeSession {self.unfinishedRebuildFolders[session]=item.directory}
+                    // A meeting with nothing left to rebuild publishes its committed state, which clears the mark.
+                    if !reader.fullTranscriptRefreshPending && !reader.fullRefreshBuildInFlight {reader.markAllTranscriptParentsDirty()}
+                    self.retiringReaders.append((reader,reader.window,Date().addingTimeInterval(1800)))
+                    reader.scheduleTranscriptRender();self.settleRetiringReaders()
+                } catch {NSLog("zaichang-rebuild: unfinished meeting %@ could not be opened",item.id);self.rebuildUnfinishedMeetings()}
+            }
+        }
+    }
     func settleRetiringReaders() {
         retiringReaders.removeAll{entry in
             let reader=entry.reader
             if (historyReader !== reader && reader.activeSession==historyReader?.activeSession) || reader.activeSession==activeSession {return true}
-            if !reader.fullTranscriptRefreshPending && !reader.fullRefreshBuildInFlight {reader.updateMeetingContext();return true}
+            if !reader.fullTranscriptRefreshPending && !reader.fullRefreshBuildInFlight {
+                // A background rebuild can outlive the title it was opened with; publish the title saved now.
+                if let session=reader.activeSession,let folder=unfinishedRebuildFolders.removeValue(forKey:session),
+                   let title=(try? MeetingLibraryInfo.loadTitle(in:folder)) ?? nil {reader.meetingTitle=title}
+                reader.updateMeetingContext();return true
+            }
             guard Date()>entry.deadline else{return false}
             if let session=reader.activeSession {contextPublisher?.finishProjection(session:session)}
             return true
         }
-        guard !retiringReaders.isEmpty else{return}
+        guard !retiringReaders.isEmpty else{rebuildUnfinishedMeetings();return}
         for entry in retiringReaders where !entry.reader.fullRefreshBuildInFlight {entry.reader.scheduleTranscriptRender()}
         DispatchQueue.main.asyncAfter(deadline:.now()+0.2){[weak self] in self?.settleRetiringReaders()}
     }

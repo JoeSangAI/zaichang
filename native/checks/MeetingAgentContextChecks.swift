@@ -249,6 +249,25 @@ import SQLite3
     }
     leftPublisher.flushForChecks()
     try check((try leftUpdating())==false,"saved_meeting_left_mid_rebuild_finishes_and_releases_reader")
+    // A rebuild given up part way is listed for the background rebuild until a full rebuild publishes again.
+    let cutID=UUID().uuidString
+    let cut=Delegate();cut.previewRenderOnly=true;cut.isHistoryReader=true;cut.workspaceOwner=host
+    cut.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
+    cut.receive(["type":"started","session":"cut-meeting","cache_id":cutID])
+    cut.deferPresentation=true
+    for index in 0..<600 {var item=event("cut-\(index)","这是第\(index)段合成讨论。",Double(index*4));item["session"]="cut-meeting";cut.receive(item)}
+    cut.receive(["type":"stopped","session":"cut-meeting","reason":"user_stop","transcription_complete":true])
+    cut.markAllTranscriptParentsDirty();cut.deferPresentation=false;cut.updateMeetingContext();leftPublisher.flushForChecks()
+    func unfinished()async->Set<String> {await withCheckedContinuation{done in leftPublisher.unfinishedRebuildCacheIDs{done.resume(returning:$0)}}}
+    leftPublisher.finishProjection(session:"cut-meeting");leftPublisher.flushForChecks()
+    try check(await unfinished().contains(cutID),"rebuild_given_up_is_listed_for_background_rebuild")
+    let cutStart=ProcessInfo.processInfo.systemUptime
+    while cut.fullTranscriptRefreshPending || cut.fullRefreshBuildInFlight {
+        if ProcessInfo.processInfo.systemUptime-cutStart>30 {throw Failure(code:"cut_meeting_rebuild_deadline")}
+        cut.scheduleTranscriptRender();try await Task.sleep(nanoseconds:2_000_000)
+    }
+    cut.updateMeetingContext();leftPublisher.flushForChecks()
+    try check(!(await unfinished().contains(cutID)),"finished_rebuild_leaves_background_list")
     let evidence:[String:Any]=["type":"meeting_context_checks","passed":checks.count,"checks":checks,"enqueue_under_db_lock_ms":enqueueMS,"cold_cli_ms":readerMS,"bulk_parent_count":bulkRows,"bulk_rebuild_ms":bulkMS,"pause_during_bulk_ms":pauseMS!,"database":file.path,"capture":false,"cloud":false,"keychain":false]
     try JSONSerialization.data(withJSONObject:evidence,options:[.prettyPrinted,.sortedKeys]).write(to:directory.appendingPathComponent("checks.json"),options:.atomic)
     return evidence
