@@ -1672,20 +1672,38 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
               nameField.stringValue==candidate.name,renameButton.title=="确认",renameButton.isEnabled,
               editDetails?.isHidden==true,owner.naming.displayName(speaker:key)==nil else{throw Failure(code:"partial_voice_suggestion_ui")}
         try saveWindow(window,to:directory.appendingPathComponent("partial-voice-suggestion.png"))
-        renameButton.performClick(nil)
-        let deadline=Date().addingTimeInterval(2)
-        while persistenceInFlight && Date()<deadline {try await Task.sleep(nanoseconds:10_000_000)}
-        guard !persistenceInFlight,owner.naming.name(speaker:key)==candidate.name,
-              renameButton.title=="已确认",!renameButton.isEnabled else{throw Failure(code:"partial_voice_single_confirmation_failed")}
-        let supported=Set(candidate.support.map(\.id))
-        guard owner.naming.voiceConfirmations.filter({$0.name==candidate.name}).allSatisfy({Set($0.segmentIDs).isSubset(of:supported)}) else{throw Failure(code:"partial_voice_learned_unmatched_audio")}
-        undoCorrection()
-        let undoDeadline=Date().addingTimeInterval(2)
-        while persistenceInFlight && Date()<undoDeadline {try await Task.sleep(nanoseconds:10_000_000)}
-        guard !persistenceInFlight,owner.naming.name(speaker:key)==nil,owner.naming.autoNameIsSuppressed(key),nameField.stringValue.isEmpty,!renameButton.isEnabled else{throw Failure(code:"partial_voice_confirmation_undo")}
+        // What gets learned depends on the learning switch, so the check sets it itself: a value left
+        // behind by an earlier run must not decide the result (2026-12-10).
+        let policy=VoiceprintLearningPolicy(),priorPermission=UserDefaults.standard.object(forKey:VoiceprintLearningPolicy.preferenceKey)
+        defer {if let priorPermission {UserDefaults.standard.set(priorPermission,forKey:VoiceprintLearningPolicy.preferenceKey)}else{UserDefaults.standard.removeObject(forKey:VoiceprintLearningPolicy.preferenceKey)}}
+        let supported=Set(candidate.support.map(\.id)),group=Set(owner.naming.segmentIDs(for:key))
+        guard !supported.isEmpty,supported.isSubset(of:group),supported != group else{throw Failure(code:"partial_voice_fixture_has_no_unmatched_audio")}
+        for learning in [true,false] {
+            policy.setEnabled(learning)
+            owner.naming=previousNames;refresh(preferred:key)
+            guard renameButton.title=="确认",renameButton.isEnabled else{throw Failure(code:"partial_voice_suggestion_ui")}
+            renameButton.performClick(nil)
+            let deadline=Date().addingTimeInterval(2)
+            while persistenceInFlight && Date()<deadline {try await Task.sleep(nanoseconds:10_000_000)}
+            guard !persistenceInFlight,owner.naming.name(speaker:key)==candidate.name,
+                  renameButton.title=="已确认",!renameButton.isEnabled else{throw Failure(code:"partial_voice_single_confirmation_failed")}
+            // Saving the name goes on to the saved-voice pass, which widens what is learned to turns the voice
+            // check heard. Let it land, then run the same widening once more: it must stay inside the match.
+            owner.cacheWriteQueue.sync{};try await Task.sleep(nanoseconds:50_000_000)
+            _ = owner.naming.extendSpeakerConfirmations(session:key.session)
+            let learned=owner.naming.voiceConfirmations.filter{$0.name==candidate.name}
+            if learning {
+                guard !learned.isEmpty else{throw Failure(code:"partial_voice_confirmation_learned_nothing")}
+                guard learned.allSatisfy({Set($0.segmentIDs).isSubset(of:supported)}) else{throw Failure(code:"partial_voice_learned_unmatched_audio")}
+            } else {guard learned.isEmpty else{throw Failure(code:"partial_voice_learned_with_learning_off")}}
+            undoCorrection()
+            let undoDeadline=Date().addingTimeInterval(2)
+            while persistenceInFlight && Date()<undoDeadline {try await Task.sleep(nanoseconds:10_000_000)}
+            guard !persistenceInFlight,owner.naming.name(speaker:key)==nil,owner.naming.autoNameIsSuppressed(key),nameField.stringValue.isEmpty,!renameButton.isEnabled else{throw Failure(code:"partial_voice_confirmation_undo")}
+        }
         owner.naming=previousNames;owner.persistSessionNames()
         window.close()
-        return ["partial_voice_uses_same_prefilled_confirmation","partial_voice_confirmation_and_undo_work","partial_voice_learning_excludes_unmatched_audio","partial_voice_ui_does_not_show_an_automatic_group_name"]
+        return ["partial_voice_uses_same_prefilled_confirmation","partial_voice_confirmation_and_undo_work","partial_voice_learning_excludes_unmatched_audio","partial_voice_learns_nothing_with_learning_off","partial_voice_ui_does_not_show_an_automatic_group_name"]
     }
 
     private func visibleTranscriptText()->Bool {

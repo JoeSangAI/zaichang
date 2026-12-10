@@ -1,4 +1,5 @@
 import AppKit
+import Security
 
 final class MeetingDocumentView:NSView {
     override var isOpaque:Bool {true}
@@ -410,6 +411,7 @@ extension Delegate {
             self.requestSelectedLibraryParticipantSummary()
             self.reconcileOwedTitles(items)
             self.unfinishedRebuildTried=[];self.rebuildUnfinishedMeetings()
+            self.resumeInterruptedTidyUps()
         case .failure(let error):self.libraryStatus.stringValue=cacheFailureMessage(error);self.libraryRetryButton.isHidden=false
         }}
     }
@@ -604,6 +606,32 @@ extension Delegate {
                     self.retiringReaders.append((reader,reader.window,Date().addingTimeInterval(1800)))
                     reader.scheduleTranscriptRender();self.settleRetiringReaders()
                 } catch {NSLog("zaichang-rebuild: unfinished meeting %@ could not be opened",item.id);self.rebuildUnfinishedMeetings()}
+            }
+        }
+    }
+    /// A tidy-up interrupted by a quit, an update, a crash or a lost line stays unfinished until someone opens
+    /// that meeting and asks again. While nothing is being recorded the app carries such meetings on itself:
+    /// one at a time, each at most once per launch, never the one on screen (its own view has the retry).
+    /// A meeting that twice gets no further keeps its mark and its retry button. With no connection the rest wait.
+    func resumeInterruptedTidyUps() {
+        guard !isHistoryReader,!quitting,!recordingBusy,savedCoarseJobs.isEmpty,!interruptedTidyUpScanning,!interruptedTidyUpNoLine,
+              coarseRefinementExecutorOverride != nil || (!Credential.offline && Credential.existenceStatus()==errSecSuccess) else{return}
+        let shown=Set([currentCacheID,historyReader?.currentCacheID].compactMap{$0})
+        let items=recoveries.filter{!shown.contains($0.id) && !interruptedTidyUpTried.contains($0.id) && $0.transcriptionComplete && !$0.audioCleaned}
+        guard !items.isEmpty else{return}
+        interruptedTidyUpScanning=true
+        DispatchQueue.global(qos:.utility).async {
+            var found:(item:CachedMeeting,session:String)?
+            for item in items {if let session=InterruptedTidyUp.session(of:item) {found=(item,session);break}}
+            DispatchQueue.main.async {[weak self] in
+                guard let self else{return}
+                self.interruptedTidyUpScanning=false
+                guard let found,!self.quitting,!self.recordingBusy,self.savedCoarseJobs.isEmpty,
+                      self.currentCacheID != found.item.id,self.historyReader?.currentCacheID != found.item.id else{return}
+                self.interruptedTidyUpTried.insert(found.item.id)
+                NSLog("zaichang-tidy-up: meeting %@ was left unfinished, carrying on",found.item.id)
+                self.scheduleCoarseRefinement(trigger:"interrupted_resume",allowUnsealed:false,
+                    savedScope:SavedCoarseBatchScope(cacheID:found.item.id,session:found.session,cutoff:nil))
             }
         }
     }

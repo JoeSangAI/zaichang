@@ -580,3 +580,196 @@ func meetingCoarseRefinementUIChecks(directory:URL)throws->[String] {
     view.coarseRefinementExecutorOverride=nil;view.window.orderOut(nil)
     return checks
 }
+
+/// A tidy-up left "running" by a run of the app that is gone is carried on by the next launch, through the
+/// production route with a local injected response: no credential, no provider.
+@MainActor
+func interruptedTidyUpChecks(directory:URL)throws->[String] {
+    guard Credential.offline,directory.path.contains("/.runtime/") else{throw Failure(code:"interrupted_tidy_up_check_scope")}
+    _ = NSApplication.shared;NSApp.setActivationPolicy(.prohibited)
+    var checks:[String]=[]
+    func check(_ condition:Bool,_ name:String)throws {guard condition else{throw Failure(code:name)};checks.append(name)}
+    func write(_ value:Any,to file:URL)throws {try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]).write(to:file,options:.atomic)}
+    func object(_ file:URL)->[String:Any] {((try? JSONSerialization.jsonObject(with:Data(contentsOf:file))) as? [String:Any]) ?? [:]}
+
+    let running:[String:Any]=["schema":1,"session":"s","state":"running","error":""]
+    func status(_ state:String,_ error:String="",tries:Int?=nil,windows:Int?=nil)->[String:Any] {
+        var value:[String:Any]=["schema":1,"session":"s","state":state,"error":error]
+        value["automatic_resumes"]=tries;value["automatic_resume_windows"]=windows;return value
+    }
+    try check(InterruptedTidyUp.resumable(status:running,session:"s",finishedWindows:0) && !InterruptedTidyUp.resumable(status:running,session:"other",finishedWindows:0),
+              "a_tidy_up_left_running_is_carried_on_for_its_own_meeting_only")
+    try check(["previous_attempt_unknown","timeout","provider_timeout","provider_connection_unavailable","provider_http_503"].allSatisfy{InterruptedTidyUp.resumable(status:status("failed",$0),session:"s",finishedWindows:0)},
+              "a_tidy_up_stopped_by_the_line_or_the_app_is_carried_on")
+    try check(!InterruptedTidyUp.resumable(status:status("cancelled"),session:"s",finishedWindows:0) && !InterruptedTidyUp.resumable(status:status("complete"),session:"s",finishedWindows:0) &&
+              !InterruptedTidyUp.resumable(status:status("partial"),session:"s",finishedWindows:0) &&
+              ["provider_speaker_key_invalid","invalidArtifact","acoustic_source_changed","provider_http_401","budget_exceeded"].allSatisfy{!InterruptedTidyUp.resumable(status:status("failed",$0),session:"s",finishedWindows:0)},
+              "a_tidy_up_the_person_stopped_or_the_content_refused_waits_for_the_person")
+    try check(InterruptedTidyUp.resumable(status:status("running",tries:1,windows:3),session:"s",finishedWindows:3) &&
+              !InterruptedTidyUp.resumable(status:status("running",tries:2,windows:3),session:"s",finishedWindows:3) &&
+              InterruptedTidyUp.resumable(status:status("failed","provider_timeout",tries:2,windows:3),session:"s",finishedWindows:4),
+              "two_tries_that_got_no_further_end_the_automatic_resume_and_progress_reopens_it")
+
+    let root=directory.appendingPathComponent("interrupted-tidy-up-"+UUID().uuidString,isDirectory:true)
+    try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+    defer {try? FileManager.default.removeItem(at:root)}
+    func meeting(state:[String:Any]?)throws->(id:String,session:String,folder:URL) {
+        let id=UUID().uuidString,session=UUID().uuidString,folder=root.appendingPathComponent(id,isDirectory:true)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        let journal=try RecordingJournal(directory:folder,track:"mic",freeSpace:{1_000_000_000})
+        try journal.enqueue(Data(repeating:0x24,count:32768),at:9.95);try journal.enqueue(Data(repeating:0x25,count:32768),at:10.95)
+        journal.finish();journal.commitAfterTranscript(65536);journal.wait()
+        var transcript=Data()
+        for (index,text) in ["第一句已经转写完成。","第二句也已经转写完成。"].enumerated() {
+            let event:[String:Any]=["type":"segment","session":session,"source_id":"mic","track":"mic","epoch":"epoch-a","segment_id":"line-\(index)","revision":1,"final":true,"end_time_known":true,
+                                    "start":0.1+Double(index)*0.9,"end":0.8+Double(index)*0.9,"text":text,"speaker":["basis":"anonymous_cluster","source_id":"mic","epoch":"epoch-a","cluster_id":0],"quality_flags":[]]
+            transcript.append(try JSONSerialization.data(withJSONObject:event,options:[.sortedKeys]));transcript.append(10)
+        }
+        try transcript.write(to:folder.appendingPathComponent("mic-transcript.jsonl"),options:.atomic)
+        try write(["schema":1,"session":session,"capture_origin_uptime":10.0,"bundle":"*microphone*","capture_mode":"cloud","upload_authorized":true,"cloud_session_authorized":true,
+                   "asr_destination":ModelRoutes.dashScopeHost,"cloud_budget_yuan":5],to:folder.appendingPathComponent("meeting.json"))
+        try write(["schema":2,"session":session,"cloud_budget_yuan":5,"cumulative_input_audio_seconds":4,"cumulative_estimated_yuan":"0.0013","meter":["input_audio_seconds":"4","estimated_yuan":"0.0013"]],to:folder.appendingPathComponent("session-usage.json"))
+        if var state {state["session"]=session;try write(state,to:folder.appendingPathComponent(InterruptedTidyUp.statusFile))}
+        return (id,session,folder)
+    }
+    let left=try meeting(state:running),stopped=try meeting(state:status("cancelled")),stuck=try meeting(state:status("failed","previous_attempt_unknown",tries:2,windows:0)),clean=try meeting(state:nil)
+    func launch()throws->(view:Delegate,take:(Double)->(request:[String:Any],token:UUID,done:(UUID,Result<Data,Error>)->Void)?) {
+        let view=Delegate();view.previewRenderOnly=true;view.deferPresentation=true
+        view.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
+        view.recoveryRootOverride=root;view.coarseStatusCheckMode=true
+        var pending:[(request:[String:Any],token:UUID,done:(UUID,Result<Data,Error>)->Void)]=[]
+        let lock=NSLock()
+        view.coarseRefinementExecutorOverride={request,token,done in lock.lock();pending.append((request,token,done));lock.unlock()}
+        view.recoveries=try cachedMeetings(in:root)
+        return (view,{seconds in
+            let deadline=Date().addingTimeInterval(seconds)
+            while Date()<deadline {
+                lock.lock();let value=pending.isEmpty ? nil:pending.removeFirst();lock.unlock()
+                if let value {return value}
+                RunLoop.main.run(mode:.default,before:Date().addingTimeInterval(0.01))
+            }
+            return nil
+        })
+    }
+    func settle(_ view:Delegate,_ seconds:Double=5,until condition:()->Bool)->Bool {
+        let deadline=Date().addingTimeInterval(seconds)
+        while !condition(),Date()<deadline {RunLoop.main.run(mode:.default,before:Date().addingTimeInterval(0.01));view.cacheWriteQueue.sync{}}
+        return condition()
+    }
+    let first=try launch()
+    try check(first.view.recoveries.count==4 && first.view.recoveries.allSatisfy{$0.transcriptionComplete},"fixture_meetings_are_saved_and_fully_transcribed")
+    // A recording in progress comes first: nothing starts beside it.
+    first.view.phase.phase = .recording
+    first.view.resumeInterruptedTidyUps()
+    try check(first.take(0.3)==nil,"nothing_is_carried_on_while_recording")
+    first.view.phase.phase = .idle
+    first.view.resumeInterruptedTidyUps()
+    guard let request=first.take(5) else{throw Failure(code:"interrupted_tidy_up_was_not_carried_on_at_launch")}
+    checks.append("launch_carries_on_the_tidy_up_that_was_left_running")
+    let statusFile=left.folder.appendingPathComponent(InterruptedTidyUp.statusFile)
+    try check(request.request["cache_dir"] as? String==left.folder.path && request.request["session"] as? String==left.session && request.request["allow_retry"] as? Bool==true &&
+              (request.request["units"] as? [[String:Any]])?.count==2,"it_asks_again_for_that_whole_meeting_as_the_retry_button_would")
+    try check(settle(first.view){object(statusFile)["automatic_resumes"] as? Int==1} && object(statusFile)["state"] as? String=="running","the_try_is_counted_in_the_saved_status")
+    try check(first.take(0.3)==nil && first.view.savedCoarseJobs.count==1,"one_meeting_at_a_time")
+    guard let units=request.request["units"] as? [[String:Any]] else{throw Failure(code:"interrupted_tidy_up_request_shape")}
+    let records=try units.map{unit->[String:Any] in
+        guard let id=unit["unit_id"] as? String,let text=unit["text"] as? String,let hash=unit["original_text_sha256"] as? String else{throw Failure(code:"interrupted_tidy_up_unit_shape")}
+        return ["unit_id":id,"original_text_sha256":hash,"text":text]
+    }
+    let response:[String:Any]=["ok":true,"schema":1,"method":MeetingCoarseRefinement.method,"session":left.session,"cache_id":left.id,"model":"synthetic",
+                               "source_sha256":request.request["source_sha256"]!,"snapshot_sha256":request.request["snapshot_sha256"]!,"records":records]
+    request.done(request.token,.success(try JSONSerialization.data(withJSONObject:response,options:[.sortedKeys])))
+    let sidecar=left.folder.appendingPathComponent(MeetingCoarseRefinement.filename)
+    guard settle(first.view,until:{FileManager.default.fileExists(atPath:sidecar.path) && object(statusFile)["state"] as? String=="complete"}) else {
+        throw Failure(code:"interrupted_tidy_up_did_not_finish:"+String(describing:object(statusFile)))
+    }
+    try check(object(statusFile)["automatic_resumes"]==nil && first.view.savedCoarseJobs.isEmpty,"the_meeting_is_finished_and_its_count_is_cleared")
+    try check(first.take(0.5)==nil,"meetings_stopped_by_the_person_never_started_or_twice_stuck_are_left_alone")
+    try check(object(stopped.folder.appendingPathComponent(InterruptedTidyUp.statusFile))["state"] as? String=="cancelled" &&
+              object(stuck.folder.appendingPathComponent(InterruptedTidyUp.statusFile))["automatic_resumes"] as? Int==2 &&
+              !FileManager.default.fileExists(atPath:clean.folder.appendingPathComponent(InterruptedTidyUp.statusFile).path),"their_saved_status_is_untouched")
+
+    // Interrupted again in the same launch (a failure the service may get over): once per launch, then the next launch.
+    try write(["schema":1,"session":left.session,"state":"failed","error":"provider_timeout","automatic_resumes":1,"automatic_resume_windows":0],to:statusFile)
+    first.view.resumeInterruptedTidyUps()
+    try check(first.take(0.3)==nil,"a_meeting_is_tried_once_per_launch")
+    // The next launch gets there the way the app does: its library finishing loading.
+    let second=try launch()
+    second.view.recoveries=[];second.view.reloadLibrary()
+    guard let again=second.take(5) else{throw Failure(code:"interrupted_tidy_up_was_not_retried_by_the_next_launch")}
+    try check(again.request["cache_dir"] as? String==left.folder.path && settle(second.view){object(statusFile)["automatic_resumes"] as? Int==2},"the_next_launch_tries_once_more_and_counts_it")
+    again.done(again.token,.failure(SpeakerRefinementJobError.serviceFailure("provider_timeout")))
+    try check(settle(second.view){object(statusFile)["state"] as? String=="failed"} && object(statusFile)["automatic_resumes"] as? Int==2 && object(statusFile)["error"] as? String=="provider_timeout",
+              "a_failed_try_keeps_its_count")
+    let third=try launch()
+    third.view.resumeInterruptedTidyUps()
+    try check(third.take(0.5)==nil,"after_two_tries_without_progress_the_app_stops_trying_by_itself")
+    // No connection says nothing about a meeting: the try is not counted and the others are not started.
+    let fresh=try meeting(state:running),another=try meeting(state:running)
+    let fourth=try launch()
+    fourth.view.resumeInterruptedTidyUps()
+    guard let offline=fourth.take(5),let offlineID=[fresh,another].first(where:{$0.folder.path==offline.request["cache_dir"] as? String}) else{throw Failure(code:"interrupted_tidy_up_fourth_launch")}
+    let offlineStatus=offlineID.folder.appendingPathComponent(InterruptedTidyUp.statusFile)
+    guard settle(fourth.view,until:{object(offlineStatus)["automatic_resumes"] as? Int==1}) else{throw Failure(code:"interrupted_tidy_up_fourth_count")}
+    offline.done(offline.token,.failure(SpeakerRefinementJobError.serviceFailure("provider_connection_unavailable")))
+    try check(settle(fourth.view){object(offlineStatus)["state"] as? String=="failed"} && object(offlineStatus)["automatic_resumes"] as? Int==0,"a_try_without_a_connection_is_not_counted")
+    try check(fourth.take(0.5)==nil && fourth.view.interruptedTidyUpTried.count==1,"without_a_connection_the_other_meetings_wait")
+    let fifth=try launch()
+    fifth.view.resumeInterruptedTidyUps()
+    try check(fifth.take(5) != nil,"the_next_launch_takes_them_up_again")
+    for view in [first.view,second.view,third.view,fourth.view,fifth.view] {
+        for id in Array(view.savedCoarseJobs.keys) {view.cancelSpeakerRefinement(cacheID:id)}
+        view.coarseRefinementExecutorOverride=nil;view.window.orderOut(nil)
+    }
+    return checks
+}
+
+/// The same launch scan over a copy of real saved meetings under .runtime: which ones the app would carry on,
+/// and with "run" the production route for each, answered locally with the text unchanged (no provider).
+@MainActor
+func interruptedTidyUpReplay(directory:URL,run:Bool)throws->[String:Any] {
+    guard Credential.offline,directory.path.contains("/.runtime/") else{throw Failure(code:"interrupted_tidy_up_replay_scope")}
+    _ = NSApplication.shared;NSApp.setActivationPolicy(.prohibited)
+    func object(_ file:URL)->[String:Any] {((try? JSONSerialization.jsonObject(with:Data(contentsOf:file))) as? [String:Any]) ?? [:]}
+    let view=Delegate();view.previewRenderOnly=true;view.deferPresentation=true
+    view.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification))
+    view.recoveryRootOverride=directory;view.coarseStatusCheckMode=true
+    let meetings=try cachedMeetings(in:directory,recoverInterrupted:false)
+    var states:[String:Int]=[:],chosen:[[String:Any]]=[],waiting:[String:Int]=[:]
+    for item in meetings {
+        let status=object(item.directory.appendingPathComponent(InterruptedTidyUp.statusFile))
+        let state=status["state"] as? String ?? "none";states[state,default:0]+=1
+        if InterruptedTidyUp.session(of:item) != nil {
+            if item.transcriptionComplete && !item.audioCleaned {chosen.append(["id":String(item.id.prefix(8)),"state":state,"error":status["error"] as? String ?? "","finished_windows":Delegate.coarseCompletedWindows(item.directory) ?? 0])}
+            else {waiting[item.audioCleaned ? "audio_cleaned":"transcription_pending",default:0]+=1}
+        }
+    }
+    var report:[String:Any]=["meetings":meetings.count,"states":states,"carried_on":chosen,"carried_on_count":chosen.count,"interrupted_but_not_ready":waiting,"capture":false,"cloud":false]
+    guard run else{return report}
+    var requests:[[String:Any]]=[]
+    view.coarseRefinementExecutorOverride={request,token,done in
+        let units=request["units"] as? [[String:Any]] ?? [],tracks=request["audio_tracks"] as? [[String:Any]] ?? []
+        requests.append(["id":String(((request["cache_dir"] as? String ?? "") as NSString).lastPathComponent.prefix(8)),"units":units.count,"allow_retry":request["allow_retry"] as? Bool ?? false,
+                         "audio_tracks":tracks.count,"audio_seconds":tracks.reduce(0){$0+Double($1["written_bytes"] as? Int ?? 0)/32000}])
+        let records=units.map{["unit_id":$0["unit_id"] ?? "","original_text_sha256":$0["original_text_sha256"] ?? "","text":$0["text"] ?? ""] as [String:Any]}
+        let response:[String:Any]=["ok":true,"schema":1,"method":MeetingCoarseRefinement.method,"session":request["session"] ?? "","cache_id":request["cache_id"] ?? "","model":"synthetic",
+                                   "source_sha256":request["source_sha256"] ?? "","snapshot_sha256":request["snapshot_sha256"] ?? "","records":records]
+        DispatchQueue.main.async{done(token,.success((try? JSONSerialization.data(withJSONObject:response,options:[.sortedKeys])) ?? Data()))}
+    }
+    view.recoveries=meetings;view.resumeInterruptedTidyUps()
+    let deadline=Date().addingTimeInterval(600);var quietSince=Date()
+    while Date()<deadline {
+        RunLoop.main.run(mode:.default,before:Date().addingTimeInterval(0.05))
+        if !view.savedCoarseJobs.isEmpty || view.interruptedTidyUpScanning || view.libraryJob.busy {quietSince=Date()}
+        if Date().timeIntervalSince(quietSince)>2 {break}
+    }
+    view.cacheWriteQueue.sync{}
+    report["requests"]=requests
+    report["after"]=meetings.filter{view.interruptedTidyUpTried.contains($0.id)}.map{item->[String:Any] in
+        let status=object(item.directory.appendingPathComponent(InterruptedTidyUp.statusFile))
+        return ["id":String(item.id.prefix(8)),"state":status["state"] as? String ?? "none","error":status["error"] as? String ?? "",
+                "result_saved":FileManager.default.fileExists(atPath:item.directory.appendingPathComponent(MeetingCoarseRefinement.filename).path)]
+    }
+    view.coarseRefinementExecutorOverride=nil;view.window.orderOut(nil)
+    return report
+}

@@ -83,7 +83,42 @@ enum MeetingCoarseAudioInput {
 struct SavedCoarseBatchScope {
     let cacheID:String
     let session:String
-    let cutoff:Double
+    /// nil is the whole saved meeting: a tidy-up carried on after it was interrupted.
+    let cutoff:Double?
+}
+
+/// A tidy-up is started only by the view that paused or stopped its meeting. When the app quits, is
+/// updated or loses the service part way, the saved status keeps saying so and the meeting stays
+/// unfinished. This decides, from that status alone, whether the app may carry on by itself.
+enum InterruptedTidyUp {
+    static let statusFile="coarse-refinement-status.json"
+    /// After this many tries in a row that finished no further window, the meeting waits for a person.
+    static let maximumIdleResumes=2
+    /// Stopped by circumstance (the app going away, the line, the service), not by the person or the content.
+    static func passing(_ error:String)->Bool {
+        ["previous_attempt_unknown","timeout","wall_timeout","provider_timeout","provider_connection_unavailable","provider_dns_unavailable",
+         "provider_tls_unavailable","provider_unavailable","coarse_key_unavailable","provider_http_429"].contains(error) || error.hasPrefix("provider_http_5")
+    }
+    /// The Mac has no way out at the moment. Such a try says nothing about the meeting: it is not counted,
+    /// and the rest wait for the next launch or the next tidy-up that gets through.
+    static func noLine(_ error:String)->Bool {["provider_connection_unavailable","provider_dns_unavailable"].contains(error)}
+    /// "running" with no worker in this launch was left by a run that is gone.
+    static func resumable(status:[String:Any],session:String,finishedWindows:Int)->Bool {
+        guard status["session"] as? String==session else{return false}
+        switch status["state"] as? String {
+        case "running":break
+        case "failed":guard passing(status["error"] as? String ?? "") else{return false}
+        default:return false
+        }
+        return (status["automatic_resumes"] as? Int ?? 0)<maximumIdleResumes || finishedWindows>(status["automatic_resume_windows"] as? Int ?? 0)
+    }
+    /// The meeting's session when its tidy-up was interrupted and may be carried on. Reads three small files.
+    static func session(of meeting:CachedMeeting)->String? {
+        guard let status=try? MeetingCoarseAudioInput.object(meeting.directory.appendingPathComponent(statusFile),limit:64*1024),
+              let session=(try? meeting.metadata())?["session"] as? String,
+              resumable(status:status,session:session,finishedWindows:Delegate.coarseCompletedWindows(meeting.directory) ?? 0) else{return nil}
+        return session
+    }
 }
 
 extension Delegate {
@@ -153,7 +188,7 @@ extension Delegate {
         guard (!Credential.offline || coarseRefinementExecutorOverride != nil),!quitting,!meetingDeletionBusy else{return}
         let cacheID:String,session:String,boundary:Double?,isSavedScope:Bool
         if let savedScope {
-            guard savedScope.cutoff.isFinite,savedScope.cutoff>0 else{return}
+            if let cutoff=savedScope.cutoff {guard cutoff.isFinite,cutoff>0 else{return}}
             cacheID=savedScope.cacheID;session=savedScope.session;boundary=savedScope.cutoff;isSavedScope=true
         } else {
             guard !sessionLocalOnly,let currentID=currentCacheID,UUID(uuidString:currentID) != nil,let currentSession=activeSession,
@@ -164,6 +199,7 @@ extension Delegate {
         let base=recoveryBase(),folder=recoveryBase().appendingPathComponent(cacheID,isDirectory:true)
         let owner=workspaceOwner ?? self
         if owner.savedCoarseJobs[cacheID] != nil {
+            if isSavedScope,boundary==nil {return}
             // Let the earlier pause commit its finished windows. Its completion
             // schedules one fresh snapshot for audio appended since that pause.
             owner.pendingCoarseCutoffs[cacheID]=max(owner.pendingCoarseCutoffs[cacheID] ?? 0,boundary ?? self.phase.elapsed)
@@ -193,7 +229,7 @@ extension Delegate {
             coarseProcessingProgress=CoarseProcessingProgress(runID:token.uuidString,stage:"preparing",completed:0,total:0)
             coarseProcessingSummary=nil
         }
-        saveCoarseStatus(cacheID:cacheID,session:session,state:"running")
+        saveCoarseStatus(cacheID:cacheID,session:session,state:"running",automaticResume:trigger=="interrupted_resume")
         if !isSavedScope {
             observeCoarseProgress(cacheID:cacheID,session:session,token:token,job:job)
             diagnostic.stringValue="正在整理暂停前的内容…";updateUI();refreshOpenSpeakerReview()
@@ -227,7 +263,8 @@ extension Delegate {
                     var request=try JSONSerialization.jsonObject(with:JSONEncoder().encode(payload)) as! [String:Any]
                     request["audio_tracks"]=try MeetingCoarseAudioInput.tracks(meeting:meeting,events:events,allowUnsealed:allowUnsealed,cutoff:boundary)
                     request["run_id"]=token.uuidString
-                    request["allow_retry"]=trigger=="manual_retry"
+                    // Carrying on an interrupted run asks again for the windows it left unanswered, as the retry button does.
+                    request["allow_retry"]=trigger=="manual_retry" || trigger=="interrupted_resume"
                     request["cache_dir"]=folder.path
                     var signatureInput=request
                     for name in ["run_id","source_sha256","snapshot_sha256","allow_retry"] {signatureInput.removeValue(forKey:name)}
@@ -324,6 +361,9 @@ extension Delegate {
         return status["completed"] as? Int
     }
     func continuePendingCoarseBatch(cacheID:String,session:String) {
+        // Every tidy-up ends here; with none queued for this meeting, the next interrupted one may start.
+        let owner=workspaceOwner ?? self
+        defer {DispatchQueue.main.async{[weak owner] in owner?.resumeInterruptedTidyUps()}}
         guard !quitting,!meetingDeletionBusy,
               let cutoff=(workspaceOwner ?? self).pendingCoarseCutoffs.removeValue(forKey:cacheID) else{return}
         if currentCacheID==cacheID,activeSession==session {
@@ -364,13 +404,31 @@ extension Delegate {
         speakerRefinementMessage=coarseFailureMessage(error)
         if !speakerRefinementCheckMode {updateUI()}
     }
-    func saveCoarseStatus(cacheID:String,session:String,state:String,error:Error?=nil) {
-        guard !Credential.offline else{return}
+    func saveCoarseStatus(cacheID:String,session:String,state:String,error:Error?=nil,automaticResume:Bool=false) {
+        guard !Credential.offline || coarseStatusCheckMode else{return}
         let directory=recoveryBase().appendingPathComponent(cacheID,isDirectory:true)
-        let value:[String:Any]=["schema":1,"session":session,"state":state,"error":error.map{coarseErrorCode($0)} ?? "", "updated_at":ISO8601DateFormatter().string(from:Date())]
+        let code=error.map{coarseErrorCode($0)} ?? ""
+        var value:[String:Any]=["schema":1,"session":session,"state":state,"error":code, "updated_at":ISO8601DateFormatter().string(from:Date())]
+        let owner=workspaceOwner ?? self
+        if state=="failed",InterruptedTidyUp.noLine(code) {owner.interruptedTidyUpNoLine=true} else if state=="complete" || state=="partial" {owner.interruptedTidyUpNoLine=false}
         cacheWriteQueue.async {
             guard let metadata=try? MeetingCoarseAudioInput.object(directory.appendingPathComponent("meeting.json")),metadata["session"] as? String==session else{return}
-            try? JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]).write(to:directory.appendingPathComponent("coarse-refinement-status.json"),options:.atomic)
+            let file=directory.appendingPathComponent(InterruptedTidyUp.statusFile)
+            // Count the app's own tries since a tidy-up last finished or a person last asked for one,
+            // starting over whenever a try got further than the one before.
+            let prior=(try? MeetingCoarseAudioInput.object(file,limit:64*1024)) ?? [:]
+            if state=="running" {
+                if automaticResume {
+                    let windows=Self.coarseCompletedWindows(directory) ?? 0
+                    let further=windows>(prior["automatic_resume_windows"] as? Int ?? 0)
+                    value["automatic_resumes"]=(further ? 0:(prior["automatic_resumes"] as? Int ?? 0))+1
+                    value["automatic_resume_windows"]=windows
+                }
+            } else if state != "complete" {
+                for name in ["automatic_resumes","automatic_resume_windows"] {value[name]=prior[name]}
+                if state=="failed",InterruptedTidyUp.noLine(code),let tries=prior["automatic_resumes"] as? Int {value["automatic_resumes"]=max(0,tries-1)}
+            }
+            try? JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]).write(to:file,options:.atomic)
         }
     }
     var hasCoarseResult:Bool {

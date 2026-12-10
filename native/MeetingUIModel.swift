@@ -111,13 +111,15 @@ struct SessionNames {
     // A person named while still talking keeps talking under that name. Cover the
     // turns since then that the voice check heard as that person; the same
     // record keeps undo and revocation whole. A voice number can move to a new
-    // speaker, so a merely inherited name is never learned (2026-12-01).
+    // speaker, so a merely inherited name is never learned (2026-12-01). Naming a
+    // whole voice pins every turn it has, which is not hearing each one: a
+    // confirmation that left unmatched turns out stays that narrow (2026-12-10).
     mutating func extendSpeakerConfirmations(session:String)->Bool {
         var changed=false
         for (index,record) in voiceConfirmations.enumerated() where record.session==session {
             let keys=Set(record.segmentIDs.compactMap{key(segment:$0)})
             guard keys.count==1,let key=keys.first,speakerNames[key]==record.name else{continue}
-            let heard=segmentIDs(for:key).filter{name(segment:$0)==record.name && (isPersonallyNamed(segment:$0) || voiceChecks[$0]==record.name)}
+            let heard=segmentIDs(for:key).filter{name(segment:$0)==record.name && voiceChecks[$0]==record.name}
             let next=Array(Set(record.segmentIDs).union(heard)).sorted()
             guard next.count>record.segmentIDs.count,next.count<=4096 else{continue}
             voiceConfirmations[index]=SessionVoiceConfirmation(id:record.id,session:record.session,name:record.name,person:record.person,segmentIDs:next,createdAt:record.createdAt)

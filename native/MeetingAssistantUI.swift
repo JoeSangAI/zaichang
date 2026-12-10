@@ -172,6 +172,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     var replayingHistory=false;var deferPresentation=false
     var speakerRefinementJob=SpeakerRefinementJob()
     var savedCoarseJobs:[String:SpeakerRefinementJob]=[:]
+    var interruptedTidyUpTried:Set<String>=[];var interruptedTidyUpScanning=false;var interruptedTidyUpNoLine=false
+    /// Offline checks keep no tidy-up status unless a check asks to see it.
+    var coarseStatusCheckMode=false
     var pendingCoarseCutoffs:[String:Double]=[:]
     var lastCoarseInputSignatures:[String:String]=[:]
     var coarseProcessingProgress:CoarseProcessingProgress?
@@ -2562,6 +2565,11 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     @MainActor static func main() async {
         RuntimeConfiguration.applyMeetingZone()
         if CommandLine.arguments.contains("--update-probe") {print(AppUpdater.current);exit(0)}
+        // The offline checks share one preference domain between runs, and a check that fails exits without
+        // putting the learning switch back. Every check starts from "never chosen" and sets what it needs.
+        if Bundle.main.object(forInfoDictionaryKey:"OfflineQA") as? Bool==true,CommandLine.arguments.count>=2,CommandLine.arguments[1].hasSuffix("-self-test") {
+            UserDefaults.standard.removeObject(forKey:VoiceprintLearningPolicy.preferenceKey)
+        }
         if runMeetingNotesChecks() {return}
         if CommandLine.arguments.count>=2,Credential.offline {
             let flag=CommandLine.arguments[1]
@@ -2600,6 +2608,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         }
         if CommandLine.arguments.count==4,CommandLine.arguments[1]=="--voiceprint-saved-feature-review",Credential.offline {
             do {let result=try voiceprintSavedFeatureReview(archiveURL:URL(fileURLWithPath:CommandLine.arguments[2]),featuresURL:URL(fileURLWithPath:CommandLine.arguments[3]));print(String(data:try JSONSerialization.data(withJSONObject:result,options:.sortedKeys),encoding:.utf8)!)}catch{print("voiceprint-saved-feature-failed: \(error)");exit(1)};return
+        }
+        if [3,4].contains(CommandLine.arguments.count),CommandLine.arguments[1]=="--interrupted-tidy-up-replay",Credential.offline {
+            do {let result=try interruptedTidyUpReplay(directory:URL(fileURLWithPath:CommandLine.arguments[2]),run:CommandLine.arguments.last=="run");print(String(data:try JSONSerialization.data(withJSONObject:result,options:[.sortedKeys,.prettyPrinted]),encoding:.utf8)!)}catch{print("interrupted-tidy-up-replay-failed: \(error)");exit(1)};return
         }
         if CommandLine.arguments.count==3,CommandLine.arguments[1]=="--saved-voice-self-test",Credential.offline {
             do {let result=try await savedVoiceRecognitionChecks(directory:URL(fileURLWithPath:CommandLine.arguments[2]));print(String(data:try JSONSerialization.data(withJSONObject:result,options:.sortedKeys),encoding:.utf8)!)}catch{print("saved-voice-failed: \(error)");exit(1)};return
@@ -2764,8 +2775,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
                 let ui=try meetingSpeakerRefinementUIChecks(directory:directory)
                 let coarse=try meetingCoarseRefinementChecks(directory:directory)
                 let coarseUI=try meetingCoarseRefinementUIChecks(directory:directory)
+                let interrupted=try interruptedTidyUpChecks(directory:directory)
                 let attention=try recordingAttentionChecks()
-                let checks=job+artifact+core+ui+coarse+coarseUI+attention
+                let checks=job+artifact+core+ui+coarse+coarseUI+interrupted+attention
                 print(String(data:try JSONSerialization.data(withJSONObject:["type":"speaker_refinement_checks","passed":checks.count,"checks":checks,"capture":false,"cloud":false],options:[.sortedKeys]),encoding:.utf8)!)
             } catch {print("speaker-refinement-check-failed: \(error)");exit(1)};return
         }
