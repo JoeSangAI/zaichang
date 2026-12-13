@@ -62,6 +62,20 @@ class BundleGateTests(unittest.TestCase):
             (app / 'Contents/MacOS/tool').write_bytes(b'\xcf\xfa\xed\xfe' + b'/nobody/src/file.swift')
             self.assertEqual(release_public.problems_in(app, '0.5.0', home='/nobody'), [])
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS release workspace')
+    def test_release_workspace_is_private_and_stable_for_foundation(self):
+        with release_public.release_workspace() as temporary:
+            folder = Path(temporary)
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(folder.is_relative_to(Path.home().resolve()))
+            self.assertEqual(folder.resolve(strict=True), folder)
+            # The same comparison that protects a meeting's recycle bin.
+            code = ('import Foundation; let p = CommandLine.arguments[1]; '
+                    'print(URL(fileURLWithPath:p).resolvingSymlinksInPath().standardizedFileURL.path)')
+            path = subprocess.check_output(['xcrun', 'swift', '-e', code, str(folder)], text=True).strip()
+            self.assertEqual(path, str(folder))
+        self.assertFalse(folder.exists())
+
     def test_private_path_in_download_fails_even_across_read_boundary(self):
         # Runtime dependencies and embedded build paths are independent release checks.
         with tempfile.TemporaryDirectory() as temporary:

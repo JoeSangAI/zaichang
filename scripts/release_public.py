@@ -177,8 +177,14 @@ def relay_upload(host, tag, file):
     run('ssh', '-o', 'BatchMode=yes', host, post, input=f"Authorization: Bearer {run('gh', 'auth', 'token').strip()}\n")
 
 
+def upload_host():
+    # A release machine can keep GitHub authentication local without changing the shared relay setting.
+    if os.environ.get('ZAICHANG_DIRECT_UPLOAD') == '1': return ''
+    return RELAY.read_text().strip() if RELAY.exists() else ''
+
+
 def upload(tag, file):
-    host = RELAY.read_text().strip() if RELAY.exists() else ''
+    host = upload_host()
     for attempt in range(6):
         if host:
             try: return relay_upload(host, tag, Path(file))
@@ -247,6 +253,15 @@ def stage_release_source(clone, target):
         run('cp', '-Rc', source, target / 'native' / name)
 
 
+def release_workspace():
+    # Foundation may spell /private/tmp as /tmp. The meeting restore checks correctly
+    # reject an unexpected alias. Build and run them in a single unaliased, private directory.
+    parent = Path('/Library/Caches')
+    if parent.resolve(strict=True) != parent or parent.is_relative_to(Path.home().resolve()):
+        raise RuntimeError('发版缓存目录指向其他位置或位于个人目录中')
+    return tempfile.TemporaryDirectory(prefix='zaichang-', dir=parent)
+
+
 def build(clone, version):
     sys.path.insert(0, str(clone))
     import app_version
@@ -261,7 +276,7 @@ def build(clone, version):
     work = Path(clone) / relative
     work.mkdir(parents=True, exist_ok=True)
     app = work / '在场.app'
-    with tempfile.TemporaryDirectory(prefix='zaichang-', dir='/private/tmp') as temporary:
+    with release_workspace() as temporary:
         stage = Path(temporary)
         stage_release_source(clone, stage)
         subprocess.run([sys.executable, 'scripts/install_standalone.py', '--build-only', '--sign', identity],
