@@ -1,8 +1,10 @@
+import os
 import plistlib
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +61,25 @@ class BundleGateTests(unittest.TestCase):
             app = self.app(temporary)
             (app / 'Contents/MacOS/tool').write_bytes(b'\xcf\xfa\xed\xfe' + b'/nobody/src/file.swift')
             self.assertEqual(release_public.problems_in(app, '0.5.0', home='/nobody'), [])
+
+    def test_private_path_in_download_fails_even_across_read_boundary(self):
+        # Runtime dependencies and embedded build paths are independent release checks.
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            local = os.fsencode(Path(__file__).resolve())
+            for name in ('Zaichang.zip', 'Zaichang-update.zip', 'Zaichang-models.zip'):
+                with zipfile.ZipFile(folder / name, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+                    archive.write(ROOT / 'app_version.py', 'app_version.py')
+            release_public.check_archive_paths(folder, home=ROOT)
+            for name in ('Zaichang-update.zip', 'Zaichang-models.zip', 'Zaichang.zip'):
+                with self.subTest(package=name):
+                    path = folder / name
+                    baseline = path.read_bytes()
+                    with zipfile.ZipFile(path, 'a', compression=zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr('compiler-path', bytes(1024 * 1024 - 3) + local)
+                    with self.assertRaisesRegex(RuntimeError, '本机用户目录'):
+                        release_public.check_archive_paths(folder, home=ROOT)
+                    path.write_bytes(baseline)
 
 
 class PublicInstallerTests(unittest.TestCase):

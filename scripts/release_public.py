@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -218,6 +219,34 @@ def publish_models(dist, feed):
     run('gh', 'release', 'edit', tag, '--draft=false', '--latest=false', '--repo', REPO)
 
 
+def check_archive_paths(dist, home=None):
+    """Check the files people download, including Swift assertions and debug records."""
+    marker = os.fsencode(home or Path.home()).rstrip(b'/') + b'/'
+    for name in ('Zaichang.zip', 'Zaichang-update.zip', 'Zaichang-models.zip'):
+        with zipfile.ZipFile(Path(dist) / name) as package:
+            for entry in package.infolist():
+                if marker in entry.filename.encode():
+                    raise RuntimeError(f'{name} 的文件名包含本机目录')
+                with package.open(entry) as stream:
+                    tail = b''
+                    while chunk := stream.read(1024 * 1024):
+                        data = tail + chunk
+                        if marker in data:
+                            raise RuntimeError(f'{name} 包含本机用户目录，请在隔离目录重新构建')
+                        tail = data[-len(marker):]
+
+
+def stage_release_source(clone, target):
+    """SwiftPM embeds its resource fallback and source locations even after signing."""
+    clone, target = Path(clone), Path(target)
+    run('git', '-C', clone, 'diff', '--quiet', 'HEAD', '--')
+    run('git', '-C', clone, 'checkout-index', '--all', '--prefix', str(target) + '/')
+    # Copy the SDKs as directories: SwiftPM resolves symlinks back to the developer's checkout.
+    for name in ('local-speaker-install', 'local-embedding-install'):
+        source = (clone / 'native' / name).resolve(strict=True)
+        run('cp', '-Rc', source, target / 'native' / name)
+
+
 def build(clone, version):
     sys.path.insert(0, str(clone))
     import app_version
@@ -227,11 +256,24 @@ def build(clone, version):
     days = certificate_days_left(identity)
     if days is not None and days < 1: raise RuntimeError('签名证书已过期：先在 Xcode 里续期，再发版')
     if days is not None and days < 30: print(f'提醒：签名证书还有 {days} 天到期，到期前要在 Xcode 里续期。', file=sys.stderr)
-    work = Path(clone) / '.runtime/build/standalone'
-    for old in work.glob('在场.previous-*.app'): shutil.rmtree(old)
-    subprocess.run([sys.executable, 'scripts/install_standalone.py', '--build-only', '--sign', identity], cwd=clone, check=True,
-                   stdout=subprocess.DEVNULL)
+    # Use a private build directory outside the account's home. Keep local development builds incremental.
+    relative = Path('.runtime/build/standalone')
+    work = Path(clone) / relative
+    work.mkdir(parents=True, exist_ok=True)
     app = work / '在场.app'
+    with tempfile.TemporaryDirectory(prefix='zaichang-', dir='/private/tmp') as temporary:
+        stage = Path(temporary)
+        stage_release_source(clone, stage)
+        subprocess.run([sys.executable, 'scripts/install_standalone.py', '--build-only', '--sign', identity],
+                       cwd=stage, check=True, stdout=subprocess.DEVNULL)
+        built = stage / relative
+        verify_signature(built / app.name)
+        for old in work.glob('在场.previous-*.app'):
+            shutil.rmtree(old)
+        if app.exists():
+            app.rename(work / f'在场.previous-{time.time_ns()}.app')
+        shutil.move(str(built / app.name), app)
+        shutil.copy2(built / 'source-receipt.json', work / 'release-source-receipt.json')
     verify_signature(app)
     problems = problems_in(app, version)
     if problems: raise RuntimeError('这个包不能发：\n' + '\n'.join(problems))
@@ -239,6 +281,7 @@ def build(clone, version):
 
 
 def publish(clone, dist, version, wait=0):
+    check_archive_paths(dist)
     commit = run('git', '-C', clone, 'rev-parse', 'HEAD').strip()
     for _ in range(wait // 5 + 1):
         remote = run('git', '-C', clone, 'ls-remote', 'origin', 'refs/heads/main').split()[0]
@@ -270,7 +313,9 @@ def release_if_new(clone, build_only=False):
     if problem: raise RuntimeError(problem)
     dist = ROOT / '.runtime/release' / version
     feed = package(build(clone, version), dist, version)
-    if build_only: return {'released': False, 'version': version, 'dist': str(dist), 'feed': feed}
+    if build_only:
+        check_archive_paths(dist)
+        return {'released': False, 'version': version, 'dist': str(dist), 'feed': feed}
     with publishing(): publish(clone, dist, version)
     return {'released': True, 'version': version, 'update_mb': (dist / 'Zaichang-update.zip').stat().st_size >> 20}
 
@@ -324,7 +369,7 @@ def main():
         else: result = release_if_new(args.clone, args.build_only)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         print(getattr(error, 'stderr', '') or str(error), file=sys.stderr)
         return 1
 
