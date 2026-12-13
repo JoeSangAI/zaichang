@@ -745,14 +745,13 @@ final class MeetingAgentPanel: NSView {
 
     @objc private func sendMessage() {
         let text = composer.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        var params: [String: Any] = ["text": text]
+        guard !text.isEmpty, let onCommand else { return }
         composer.string = ""
         composerPlaceholder.isHidden = false
         // Cover connection/startup latency before the first service snapshot.
         state["awaiting_response"] = true; state["activity"] = "正在发送…"
         renderMessages(state["messages"] as? [[String: Any]] ?? [])
-        onCommand?("send", params)
+        onCommand("send", ["text": text])
     }
 
     private func renderRuntimeStatus(_ snapshot: [String: Any]) {

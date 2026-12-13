@@ -12,7 +12,6 @@ from pathlib import Path
 
 VERSION = "0.2.3"
 READER = Path(__file__).resolve().parents[1] / "skills/meeting-context/scripts/meeting-context"
-PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 INSTRUCTIONS = """在场 Zaichang is the local meeting recorder, not Tencent Meetings.
 Call current_meeting first; never substitute a historical meeting for current.
 Follow-up reads must use its returned session and revision. No current meeting,
@@ -95,48 +94,151 @@ def call_tool(name, values):
             "structuredContent": data, "isError": data.get("status") in {"error", "unavailable"}}
 
 
-def handle(request):
-    if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
-    if "id" not in request:
-        return None
-    response = {"jsonrpc": "2.0", "id": request["id"]}
-    method = request["method"]
-    params = request.get("params", {})
-    try:
-        if not isinstance(params, dict):
-            raise ValueError("invalid_params")
-        if method == "initialize":
+DESCRIPTION = {"capabilities": {"tools": {}}, "instructions": INSTRUCTIONS}
+PRIVATE_CATALOG = False
+
+# This entry point also ships on its own. Both stdio servers share the same wire tests.
+MODERN = "2026-07-28"
+LEGACY = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+PREFIX = "io.modelcontextprotocol/"
+PROTOCOL = PREFIX + "protocolVersion"
+CAPABILITIES = PREFIX + "clientCapabilities"
+CLIENT = PREFIX + "clientInfo"
+SERVER = PREFIX + "serverInfo"
+INFO = {"name": "zaichang", "version": VERSION}
+
+
+def error(ident, code, message, **data):
+    detail = {"code": code, "message": message}
+    if data:
+        detail["data"] = data
+    return {"jsonrpc": "2.0", "id": ident, "error": detail}
+
+
+def result(ident, modern, body):
+    if modern:
+        body = {**body, "resultType": "complete", "_meta": {SERVER: INFO}}
+    return {"jsonrpc": "2.0", "id": ident, "result": body}
+
+
+def tool_error(ident, modern, message):
+    return result(ident, modern, {"content": [{"type": "text", "text": message}], "isError": True})
+
+
+def unique_keys(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("duplicate_key")
+    return values
+
+
+def valid_info(value):
+    return isinstance(value, dict) and all(isinstance(value.get(k), str) and value[k] for k in ("name", "version"))
+
+
+class Protocol:
+    def __init__(self):
+        self.legacy = False
+        self.awaiting_confirmation = False
+
+    def handle(self, request):
+        if not isinstance(request, dict):
+            return error(None, -32600, "Invalid Request")
+        if "id" not in request:
+            # A legacy client may accept our counteroffer. No other notification
+            # can negotiate a version or reach a tool.
+            if (self.awaiting_confirmation and request.get("jsonrpc") == "2.0"
+                    and request.get("method") == "notifications/initialized"
+                    and request.get("params", {}) == {}
+                    and not set(request) - {"jsonrpc", "method", "params"}):
+                self.legacy, self.awaiting_confirmation = True, False
+            return None
+        ident, method = request["id"], request.get("method")
+        if (type(ident) not in (str, int) or request.get("jsonrpc") != "2.0"
+                or not isinstance(method, str) or not method or set(request) - {"jsonrpc", "id", "method", "params"}):
+            return error(None, -32600, "Invalid Request")
+        params = request.get("params", {})
+        if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+            return error(ident, -32602, "Invalid params")
+        meta = params.get("_meta", {})
+        modern = method == "server/discover" or any(k.startswith(PREFIX) for k in meta)
+        if ("progressToken" in meta and type(meta["progressToken"]) not in (str, int)
+                or set(meta) & {"protocolVersion", "clientCapabilities", "clientInfo"}):
+            return error(ident, -32602, "Invalid metadata")
+        if modern:
+            # Modern requests neither use nor change the legacy handshake.
+            version = meta.get(PROTOCOL)
+            if not isinstance(version, str) or not version:
+                return error(ident, -32602, "Missing protocol version")
+            if version != MODERN:
+                return error(ident, -32022, "Unsupported protocol version", supported=[MODERN, *LEGACY], requested=version)
+            if (not isinstance(meta.get(CAPABILITIES), dict) or CLIENT in meta and not valid_info(meta[CLIENT])
+                    or PREFIX + "logLevel" in meta and meta[PREFIX + "logLevel"] not in
+                    ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")):
+                return error(ident, -32602, "Invalid metadata")
+        if method == "initialize" and not modern:
+            self.legacy = self.awaiting_confirmation = False
             version = params.get("protocolVersion")
-            response["result"] = {"protocolVersion": version if isinstance(version, str) and version in PROTOCOLS else "2025-11-25",
-                                  "capabilities": {"tools": {}},
-                                  "serverInfo": {"name": "zaichang", "version": VERSION},
-                                  "instructions": INSTRUCTIONS}
-        elif method == "ping":
-            response["result"] = {}
-        elif method == "tools/list":
-            response["result"] = {"tools": TOOLS}
-        elif method == "tools/call":
-            response["result"] = call_tool(params.get("name"), params.get("arguments", {}))
-        else:
-            response["error"] = {"code": -32601, "message": "Method not found"}
+            if (not isinstance(version, str) or not version or not isinstance(params.get("capabilities", {}), dict)
+                    or "clientInfo" in params and not valid_info(params["clientInfo"])):
+                return error(ident, -32602, "Invalid initialize params")
+            self.legacy = version in LEGACY
+            self.awaiting_confirmation = not self.legacy
+            return result(ident, False, {"protocolVersion": version if self.legacy else LEGACY[0],
+                                         "serverInfo": INFO, **DESCRIPTION})
+        if method not in ("server/discover", "ping", "tools/list", "tools/call"):
+            return error(ident, -32601, "Method not found")
+        fields = set(params) - {"_meta"}
+        if method == "tools/call":
+            if (fields - {"name", "arguments"} or not isinstance(params.get("name"), str)
+                    or not params["name"] or not isinstance(params.get("arguments", {}), dict)):
+                return error(ident, -32602, "Invalid tool call")
+        elif fields and not (method == "tools/list" and fields == {"cursor"} and isinstance(params["cursor"], str)):
+            return error(ident, -32602, "Invalid params")
+        if method == "server/discover":
+            return result(ident, True, {"supportedVersions": [MODERN, *LEGACY], **DESCRIPTION})
+        if method == "ping":
+            return result(ident, modern, {})
+        if not modern and not self.legacy and (method == "tools/call" or PRIVATE_CATALOG):
+            return error(ident, -32602, "Initialize first or provide request metadata")
+        return dispatch(ident, method, params, modern)
+
+
+def parse(protocol, line):
+    try:
+        request = json.loads(line, object_pairs_hook=unique_keys)
+        # Reject non-JSON numbers and unpaired surrogates before any backend access.
+        json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError):
+        return error(None, -32700, "Parse error")
+    return protocol.handle(request)
+
+
+def dispatch(ident, method, params, modern):
+    if method == "tools/list":
+        return result(ident, modern, {"tools": TOOLS})
+    name = params["name"]
+    if name not in COMMANDS:
+        return error(ident, -32602, "Unknown tool")
+    try:
+        answer = call_tool(name, params.get("arguments", {}))
     except ValueError as exc:
-        response["error"] = {"code": -32602, "message": str(exc)}
-    return response
+        return tool_error(ident, modern, str(exc)) if modern else error(ident, -32602, str(exc))
+    return result(ident, modern, answer)
+
+
+def handle(request):
+    """Handle an isolated request. The stdio connection retains its own legacy handshake."""
+    return Protocol().handle(request)
 
 
 def main():
+    protocol = Protocol()
     while True:
         line = sys.stdin.buffer.readline(65537)
-        if not line:
+        if not line or len(line) > 65536:
             return
-        if len(line) > 65536:
-            return  # Fail closed rather than parse a partial oversized request.
-        try:
-            response = handle(json.loads(line))
-        except (ValueError, UnicodeError):
-            response = {"jsonrpc": "2.0", "id": None,
-                        "error": {"code": -32700, "message": "Parse error"}}
+        response = parse(protocol, line)
         if response is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
 

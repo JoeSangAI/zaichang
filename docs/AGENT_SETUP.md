@@ -103,6 +103,10 @@
 - **写入：** 使用同样的 `## 转写词表` 格式，将 `people_terms` 指向该文件，例如 `~/Documents/People.md`。人物层的误识栏不参与自动纠正。已有自有人员系统的用户可另接 `people_loader`，契约见 [架构](ARCHITECTURE.md#可选配置接口)；普通使用不需要 Python 人员加载器。
 - **验证：** 检查人员层行数、解析错误为 0。人物候选搜索只有配置加载器或本体服务才启用；都没有时仍可手动纠正发言人、使用声音记忆。
 
+### 本机统一记忆服务（已有才接）
+
+用户同意后，按[统一记忆服务配置](ARCHITECTURE.md#本机统一记忆服务)接入。可只授权读取指定词条，回传本人确认的错听纠正要另获授权。只使用专为在场签发的令牌文件，不能将令牌正文写进配置。运行 `python3 scripts/check_connectors.py`，确认 `memory_engine_enabled` 和 `memory_engine_reachable` 均为真。已接入但读不到时，只向用户转达 `memory_engine_next_step` 所示的一步。检查只验证读取，获准词条可以为空。断连时仍可本地保存会议，恢复并获准写入后用 `python3 ontology_source.py --deliver` 重试待发纠正。若返回 `outbox_unavailable`，保留原有队列，先检查文件可读性与完整性。
+
 ### 本机本体服务（已有才接）
 
 - **适用：** 用户本机已经有一个工作台类应用，统一维护人、机构、项目（例如在 `http://127.0.0.1:8766/api/ontology` 提供清单）。没有就跳过，不要替用户搭建。
@@ -133,6 +137,12 @@ python3 scripts/check_connectors.py
 
    核对绝对脚本路径；保留仓库目录，移动后更新注册路径。其他 agent 使用同一 stdio 服务：命令 `python3`、参数为该脚本绝对路径。插件目录还包含 meeting-context Skill，可按客户端支持的插件方式安装；MCP 命令是本机直接可用的通路。
 - **验证：** 重开 Codex 会话，实际调用 `zaichang.current_meeting`。空闲时应返回无当前会议；未装读取器会返回 unavailable，不能当作成功。活跃会议必须先获得用户授权，再核对返回的会话及 revision，用同一会话读原文。不要为验收启动录音。仅 `mcp get` 成功不证明工具可调用；本机成功也不证明云端 Chat 已连通。
+
+### MCP 协议兼容
+
+独立插件和 Claude 会话内的工具桥均支持 [MCP 2026-07-28 的请求级版本声明](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)。每个请求的 `params._meta` 应包含 `io.modelcontextprotocol/protocolVersion` 和对象类型的 `io.modelcontextprotocol/clientCapabilities`，无额外能力时填空对象。可以先调用 [server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover)，也可以直接列出或调用工具。遇到 `-32022` 时按服务返回的版本列表选择双方都支持的协议。
+
+旧客户端继续用 `initialize` 握手，支持 `2024-11-05`、`2025-03-26`、`2025-06-18` 和 `2025-11-25`。未识别的握手版本会收到 `2025-11-25` 的协商建议，客户端确认支持后发送 `notifications/initialized`。独立插件只读。Claude 工具桥按当前会话的授权目录校验调用，协议协商不会授予额外权限。
 
 ## 排错
 

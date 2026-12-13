@@ -19,7 +19,7 @@ func sessionCacheRecoveryChecks(base:URL)throws->[String:Any] {
         do {try operation();throw Failure(code:"check_expected_\(code)")}
         catch let failure as Failure {guard failure.code==code else{throw failure}}
     }
-    var checks:[String]=[]
+    var checks=try journalReplayBoundaryChecks(base:base.appendingPathComponent("replay-boundaries"))
 
     let valid=folder();try FileManager.default.createDirectory(at:valid,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
     let micData=Data((0..<3200).map{UInt8(($0*7+3)%251)})
@@ -104,4 +104,63 @@ func sessionCacheRecoveryChecks(base:URL)throws->[String:Any] {
     guard try Data(contentsOf:queuedLoss.appendingPathComponent("mic-raw-manifest.json"))==queuedBefore else{throw Failure(code:"cache_recovery_offered_loss_mutated")}
     checks.append("known_queued_bytes_missing_reject_sealing")
     return ["type":"session_cache_recovery_checks","assertions":checks.count,"checks":checks,"capture":false,"network":false,"cloud_asr":false,"transcription_started":false,"pcm_mutated":false,"transcript_mutated":false]
+}
+
+
+func journalReplayBoundaryChecks(base:URL)throws->[String] {
+    let decoder=Decoder()
+    func packet(_ sid:Int,_ final:Bool,_ text:String,_ task:String="task")throws->[String:Any]? {
+        let payload:[String:Any]=["sentence_id":sid,"sentence_end":final,"text":text,
+                                  "begin_time":Double(sid-1)*1000,"end_time":Double(sid)*1000]
+        let message:[String:Any]=["header":["task_id":task,"event":"result-generated"],"payload":["output":["sentence":payload]]]
+        return try decoder.decode(message,task:task,track:"mic",session:"test",bundle:"fixture",origin:0,received:1)
+    }
+    guard try packet(1,false,"半句") != nil,let first=try packet(1,true,"已有终稿"),
+          try packet(1,false,"迟到的草稿")==nil,try packet(1,true,"已有终稿")==nil,
+          let revised=try packet(1,true,"修订终稿"),revised["revision"] as? Int==3,
+          decoder.partials.isEmpty else{throw Failure(code:"late_partial_reopened_final")}
+    for id in 2...205 {_ = try packet(id,true,"下一句")}
+    guard try packet(1,false,"过期的草稿")==nil,decoder.partials.isEmpty,
+          try packet(1,false,"重连的新句子","next") != nil else{throw Failure(code:"late_partial_after_eviction")}
+    let directory=base.appendingPathComponent(UUID().uuidString)
+    let journal=try RecordingJournal(directory:directory,track:"mic",freeSpace:{1_000_000_000})
+    let file=directory.appendingPathComponent("mic-transcript.jsonl")
+    let prior=try JSONSerialization.data(withJSONObject:first,options:[.sortedKeys])
+    try prior.write(to:file)
+    journal.record(revised);journal.wait()
+    let restored=try Data(contentsOf:file)
+    guard restored.starts(with:prior+Data([10])),restored.split(separator:10).count==2,
+          journal.processingFault()==nil else{throw Failure(code:"valid_final_without_newline_lost")}
+    let torn=[Data("{\"type\":".utf8),Data("{\"session\":".utf8)]
+    for fragment in torn {
+        let handle=try FileHandle(forWritingTo:file)
+        try handle.seekToEnd();try handle.write(contentsOf:fragment);try handle.close()
+        let restart=try RecordingJournal(directory:directory,track:"mic",freeSpace:{1_000_000_000})
+        restart.record(["type":"asr_replay","discard_segment_ids":[String]()]);restart.wait()
+        guard restart.processingFault()==nil else{throw Failure(code:"torn_tail_not_recovered")}
+    }
+    let backups=try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)
+        .filter{$0.lastPathComponent.hasPrefix("mic-transcript-incomplete-tail")}.map{try Data(contentsOf:$0)}
+    let lines=try Data(contentsOf:file).split(separator:10)
+    guard Set(backups)==Set(torn),lines.count==4,
+          lines.allSatisfy({(try? JSONSerialization.jsonObject(with:Data($0))) is [String:Any]}) else{throw Failure(code:"torn_tail_evidence_overwritten")}
+    let cache=CachedMeeting(id:directory.lastPathComponent,directory:directory,date:Date(),writtenBytes:0,pendingBytes:0,
+                            occupiedBytes:0,tracks:["mic"],audioCleaned:false,warning:false,retiredBytes:0)
+    let metadata:[String:Any]=["session":"test","archive_only_before_append":true]
+    try JSONSerialization.data(withJSONObject:metadata).write(to:directory.appendingPathComponent("meeting.json"))
+    try "已有归档".write(to:directory.appendingPathComponent("archived-preappend.txt"),atomically:true,encoding:.utf8)
+    let companion:[String:Any]=["id":"outside","text":"外部补录","start":2.0,"end":3.0]
+    try JSONSerialization.data(withJSONObject:companion).write(to:directory.appendingPathComponent("companion-transcript.jsonl"))
+    var projection=revised
+    projection["coarse_refinement_applied"]=true;projection["text"]="整理后的文字";projection["revision"]=4
+    let handle=try FileHandle(forWritingTo:file);try handle.seekToEnd()
+    try handle.write(contentsOf:JSONSerialization.data(withJSONObject:projection)+Data([10]));try handle.close()
+    let before=try Data(contentsOf:file),reading=try cache.events(),raw=try cache.replayEvents()
+    guard reading.compactMap({$0["text"] as? String})==["已有归档","整理后的文字","外部补录"],
+          raw.compactMap({$0["text"] as? String})==["修订终稿"],try Data(contentsOf:file)==before else {
+        throw Failure(code:"reading_projection_in_audio_replay")
+    }
+    return ["resume_skips_companion_and_archive","resume_preserves_raw_before_derived_revision",
+            "late_partial_does_not_reopen_final","final_revision_retained_after_reconnect",
+            "valid_final_survives_missing_newline","successive_torn_tails_preserved"]
 }

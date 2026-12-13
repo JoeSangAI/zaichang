@@ -91,7 +91,11 @@ final class MeetingAgentBridge {
     func send(_ method: String, workspace: String, params: [String: Any] = [:], completion: (([String: Any]) -> Void)? = nil) {
         guard let input else { completion?(["ok": false, "error": ["message": error ?? "助理连接不可用"]]); return }
         let id = UUID().uuidString
-        guard let data = try? JSONSerialization.data(withJSONObject: ["id": id, "method": method, "workspace_id": workspace, "params": params]) else { return }
+        let command: [String: Any] = ["id": id, "method": method, "workspace_id": workspace, "params": params]
+        guard JSONSerialization.isValidJSONObject(command), let data = try? JSONSerialization.data(withJSONObject: command) else {
+            completion?(["ok": false, "error": ["message": "无法读取本次输入，请检查后重试。"]])
+            return
+        }
         if let completion {
             callbacks[id] = completion
             DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self] in
@@ -203,7 +207,14 @@ final class MeetingAgentController: NSObject {
         panel.onResize = { [weak self] proposed, persist in self?.resizePanel(to: proposed, persist: persist) }
         service.observers[token] = { [weak self] id, snapshot in
             guard let self, id == self.workspaceID || id.isEmpty else { return }
-            if id.isEmpty { self.state["runtime_status"] = snapshot["runtime_status"]; self.state["runtime_message"] = snapshot["runtime_message"] }
+            if id.isEmpty {
+                // The service exited. History stays readable, pending controls no longer have an owner.
+                self.state["runtime_status"] = snapshot["runtime_status"]; self.state["runtime_message"] = snapshot["runtime_message"]
+                self.state["awaiting_response"] = false; self.state["activity"] = ""
+                self.state["listening"] = false; self.state["proactive"] = false
+                self.state["work"] = []; self.state["requests"] = []
+                self.state["conversation_status"] = "interrupted"
+            }
             else { self.state = snapshot; self.flashCalledName(snapshot["wake"] as? [String: Any]) }
             self.state["workspaces"] = self.owner?.currentCacheID == nil ? self.workspaces : []
             self.panel.apply(self.state)
@@ -364,14 +375,17 @@ final class MeetingAgentController: NSObject {
                 if response["ok"] as? Bool != true {self.showError(response)} else {self.bindingSucceeded=true;self.updateOverviewVisibility()}
             };return
         }
-        guard !binding else {state["runtime_message"]="助理正在连接，请稍后发送。";panel.apply(state);if let text=params["text"] as? String {panel.restoreDraft(text)};return}
+        guard !binding else {
+            if let text = params["text"] as? String { panel.restoreDraft(text) }
+            showError(["error": ["message": "助理正在连接，请稍后发送。"]])
+            return
+        }
         sync(force: true)
         // sync may start a bind after the user switches the visible meeting.
         // Do not send this input with the preceding meeting's binding.
         guard currentBindingReady else {
             if let text = params["text"] as? String { panel.restoreDraft(text) }
-            state["runtime_message"] = "助理尚未连接到当前会议，输入已保留，请连接后发送。"
-            panel.apply(state)
+            showError(["error": ["message": "助理尚未连接到当前会议，输入已保留，请连接后发送。"]])
             return
         }
         let requestedWorkspace = workspaceID

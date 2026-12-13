@@ -1434,8 +1434,8 @@ func resumeCachedMeeting(config:Config,id:String,base:URL=meetingCacheRoot(),fac
     let writerLease=try await SessionCacheWriterLease.acquireForRecovery(directory:directory)
     defer {writerLease.release()}
     guard let meeting=try cachedMeetings(in:base,recoverInterrupted:false).first(where:{$0.id==id}),!meeting.audioCleaned else{throw Failure(code:"cache_scope_invalid")}
-    let old=try meeting.events();let metadata=try meeting.metadata();let session=metadata["session"] as? String ?? old.first?["session"] as? String ?? id
-    guard session==config.session else{throw Failure(code:"cache_session_mismatch")}
+    let old=try meeting.replayEvents();let metadata=try meeting.metadata();let session=metadata["session"] as? String ?? old.first?["session"] as? String ?? id
+    guard session==config.session,old.allSatisfy({($0["session"] as? String ?? session)==session}) else{throw Failure(code:"cache_session_mismatch")}
     var approved=metadata,metadataChanged=false
     if metadata["capture_mode"] as? String=="local_only",metadata["upload_authorized"] as? Bool != true {
         guard config.resumeUploadConfirmed==true else{throw Failure(code:"local_audio_upload_not_confirmed")}
@@ -1954,7 +1954,7 @@ struct CaptureControlAcknowledgement {
         precondition(clock.origin()==100 && clock.elapsed(101)==1)
         syntheticBox.put(Data([0,0]),at:200);precondition(clock.origin()==100 && clock.elapsed(201)==101)
         let noAudioClock=CaptureBudgetClock();let emptyBox=Mailbox(captureClock:noAudioClock);emptyBox.put(Data(),at:300);precondition(noAudioClock.elapsed(400)==0)
-        let decoder = Decoder()
+        var decoder = Decoder()
         func object(_ final: Bool, _ text: String, _ end: Any = NSNull(), _ task: String = "t") -> [String: Any] {
             ["header": ["event": "result-generated", "task_id": task], "payload": ["output": ["sentence": ["sentence_id": 1,
               "begin_time": 100.0, "end_time": end, "sentence_end": final, "text": text, "speaker_id": NSNull()]]]]
@@ -1975,6 +1975,10 @@ struct CaptureControlAcknowledgement {
         precondition(failures == 2)
         let empty = try decode(object(true, "", 900.0))
         precondition(empty == nil)
+        let latePartial = try decode(object(false, "迟到的草稿"))
+        let repeatedFinal = try decode(object(true, "数值15.2", 800.0))
+        precondition(latePartial == nil && repeatedFinal == nil && decoder.partials.isEmpty && decoder.sequence == 2)
+        decoder = Decoder()
         _ = try decode(object(false, "合成中文片段"))
         let shifted = try decode(object(true, "unexpected English result", 900.0))!
         precondition((shifted["quality_flags"] as? [String]) == ["language_shift_needs_review"])

@@ -3,6 +3,7 @@ import Foundation
 func sharedPersonIdentityChecks() throws->[String:Any] {
     let reference=SharedPersonReference(id:"person:0123456789abcdef0123",name:"合成人物",evidence:["/tmp/synthetic/people.md"])
     _=try reference.validated()
+    _=try SharedPersonReference(id:reference.id,name:reference.name,evidence:["memory:"+reference.id]).validated()
     let encoded=try JSONEncoder().encode(reference)
     let decoded=try JSONDecoder().decode(SharedPersonReference.self,from:encoded);precondition(decoded==reference)
     var checks=["reference_codable_round_trip"]
@@ -12,6 +13,7 @@ func sharedPersonIdentityChecks() throws->[String:Any] {
                     SharedPersonReference(id:"person:guessed",name:"合成",evidence:reference.evidence),
                     SharedPersonReference(id:reference.id,name:"坏\u{0}姓名",evidence:reference.evidence),
                     SharedPersonReference(id:reference.id,name:reference.name,evidence:[]),
+                    SharedPersonReference(id:reference.id,name:reference.name,evidence:["memory:person:aaaaaaaaaaaaaaaaaaaa"]),
                     SharedPersonReference(id:reference.id,name:reference.name,evidence:["/tmp/../private/file"])] {
         do {_=try invalid.validated();preconditionFailure("invalid identity accepted")}catch{}
     }

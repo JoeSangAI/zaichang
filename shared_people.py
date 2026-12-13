@@ -4,7 +4,7 @@ No registry, parser, identity merge, or binding is owned here. The caller must
 show candidates and obtain an explicit selection before saving a reference.
 """
 from __future__ import annotations
-from runtime_config import connectors
+from runtime_config import connectors, memory_configured
 import argparse
 import importlib.util
 import json
@@ -54,6 +54,8 @@ def canonical_path(value, *, directory=False):
 
 
 def load_authoritative_people(module_path=None, focus_root=None):
+    if memory_configured():
+        raise SharedPeopleUnavailable('memory_restricted')
     config = connectors()
     module_path = module_path or config.get('people_loader')
     roots = config.get('project_roots', [])
@@ -107,17 +109,19 @@ def validated_person(person, focus):
 
 
 def ontology_people(ontology_reader=None):
-    """People from the configured ontology, or None (not configured or unreachable): the caller
-    then keeps the people loader. Imported lazily so a missing connector costs nothing."""
+    """Only the legacy connector permits falling back to a local loader."""
     if ontology_reader is None:
         import ontology_source
         if not ontology_source.enabled():
             return None
         ontology_reader = ontology_source.read_people
     try:
-        return ontology_reader()
+        people = ontology_reader()
     except Exception:
-        return None
+        people = None
+    if people is None and memory_configured():
+        raise SharedPeopleUnavailable('memory_unavailable')
+    return people
 
 
 def search_ontology(query, people):
@@ -169,17 +173,24 @@ def resolve_names(names, *, module_path=None, focus_root=None, rows=None, ontolo
     only to a whole name. An ambiguous name stays as it is.
     """
     owners = {}
+    terms = {}
+    restricted = memory_configured()
     if module_path is None and focus_root is None and (found := ontology_people(ontology_reader)) is not None:
-        for candidate, spellings, _ in found:
+        for candidate, spellings, misheard in found:
             for spelling in spellings:
                 owners.setdefault(spelling.casefold(), set()).add(candidate['reference']['name'])
+            if restricted:
+                for spelling in misheard:
+                    terms.setdefault(spelling.casefold(), set()).add(candidate['reference']['name'])
+        # A second read could be stale. Organizations and projects are never people.
+        if restricted:
+            rows = []
     else:
         people, focus = load_authoritative_people(module_path, focus_root)
         for person in people:
             candidate, spellings = validated_person(person, focus)
             for spelling in spellings:
                 owners.setdefault(spelling.casefold(), set()).add(candidate['reference']['name'])
-    terms = {}
     if rows is None:
         from shared_terms import compiled_owners
         # Ontology project names are not people's names.

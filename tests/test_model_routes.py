@@ -7,6 +7,24 @@ from tests.test_incremental_overview import MeetingIncrementalOverviewTests
 import runtime_config as rc
 
 class RouteTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_new_work_inherits_model_and_effort_without_changing_tier_or_permissions(self):
+        from unittest.mock import patch
+        service = object.__new__(ar.AssistantRuntime)
+        service.runtime = None
+        with patch.object(ar, 'connectors', return_value={}):
+            options = service._request_thread()
+        self.assertEqual(options.pop('lane'), 'work')
+        runtime = CodexRuntime(experimental_api=True)
+        runtime.request = AsyncMock(return_value={'thread': {'id': 'work'}})
+        await runtime.start_thread('/tmp', **options)
+        sent = runtime.request.await_args.args[1]
+        self.assertNotIn('model', sent)
+        self.assertNotIn('model_reasoning_effort', sent['config'])
+        self.assertEqual(sent['config']['service_tier'], 'default')
+        self.assertEqual((sent['sandbox'], sent['approvalPolicy']), ('read-only', 'never'))
+        self.assertFalse(sent['config']['features.multi_agent'])
+        self.assertTrue(sent['dynamicTools'])
+
     async def test_only_new_thread_is_pinned_and_permissions_unchanged(self):
         runtime=CodexRuntime();runtime.request=AsyncMock(return_value={'thread':{'id':'test'}})
         await runtime.start_thread('/tmp',model=rc.model_for('listener'),effort='medium',sandbox='read-only',approval_policy='never')
@@ -29,11 +47,15 @@ class PurposeRoutes(MeetingIncrementalOverviewTests):
 class ModelTable(unittest.TestCase):
     LANES={'asr','coarse_audio','overview','title','minutes','translation','listener','work'}
 
-    def test_every_lane_names_a_provider_and_a_model(self):
+    def test_only_work_inherits_model_and_effort(self):
         self.assertEqual(set(rc.MODEL_ROUTES),self.LANES)
         for lane,route in rc.MODEL_ROUTES.items():
-            self.assertEqual(set(route),{'provider','model'},lane)
-            self.assertTrue(route['provider'] and route['model'],lane)
+            self.assertEqual(set(route),{'provider','model','effort'} if lane in rc.ASSISTANT_LANES else {'provider','model'},lane)
+            self.assertTrue(route['provider'],lane)
+            if lane != 'work':
+                self.assertTrue(route['model'],lane)
+        self.assertEqual(rc.assistant_route('work', {}), {'provider':'codex', 'model':None, 'effort':None})
+        self.assertEqual(rc.assistant_route('listener', {}), {'provider':'codex', 'model':'gpt-6.1-terra', 'effort':'medium'})
 
     def test_text_jobs_share_one_dashscope_account(self):
         for lane in ('overview','title','minutes','translation'):
@@ -45,7 +67,11 @@ class ModelTable(unittest.TestCase):
         swift=(Path(rc.__file__).resolve().parent/'native/RuntimeConfiguration.swift').read_text(encoding='utf-8')
         names={'coarseAudio':'coarse_audio'}
         found={names.get(n,n):(p,m) for n,p,m in re.findall(r'static let (\w+)=Route\(provider:"([^"]+)",model:"([^"]+)"\)',swift)}
-        self.assertEqual(found,{k:(v['provider'],v['model']) for k,v in rc.MODEL_ROUTES.items()})
+        self.assertEqual(found,{k:(v['provider'],v['model']) for k,v in rc.MODEL_ROUTES.items() if k not in rc.ASSISTANT_LANES})
+        decode = lambda value: None if value == 'nil' else value.strip('"')
+        assistants = {lane:(provider,decode(model),decode(effort)) for lane,provider,model,effort in re.findall(
+            r'static let (\w+)=AssistantRoute\(provider:"([^"]+)",model:("[^"]+"|nil),effort:("[^"]+"|nil)\)',swift)}
+        self.assertEqual(assistants,{lane:(v['provider'],v['model'],v['effort']) for lane,v in rc.MODEL_ROUTES.items() if lane in rc.ASSISTANT_LANES})
         self.assertIn(f'dashScopeHost="{rc.DASHSCOPE_HOST}"',swift)
 
     def test_recordings_from_any_asr_model_ever_used_still_resume(self):

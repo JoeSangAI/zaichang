@@ -61,9 +61,11 @@ class RuntimeContract(Isolated):
     async def test_listener_thread_gets_only_read_tools_its_role_and_the_alias(self):
         result = await self.runtime.start_thread("/unused", lane="listener", dynamic_tools=[TOOL],
                                                  developer_instructions="role", model="sonnet", sandbox="read-only", effort="medium")
-        self.assertEqual(result["model"], "sonnet")
+        self.assertNotIn("model", result)
+        self.assertNotIn("reasoningEffort", result)
         [session] = self.sessions()
         options = session["meta"]["claudeCode"]["options"]
+        self.assertEqual(options["effort"], "medium")
         self.assertEqual(options["tools"], READ_TOOLS)
         self.assertEqual(options["allowedTools"], READ_TOOLS + ["mcp__zaichang"])
         self.assertEqual((options["model"], options["persistSession"], options["settingSources"]), ("sonnet", False, []))
@@ -71,6 +73,17 @@ class RuntimeContract(Isolated):
         self.assertEqual(session["meta"]["systemPrompt"], "role")
         self.assertEqual(session["tools"], ["mcp__zaichang__say"])
         self.assertEqual(session["cwd"], os.path.realpath(self.root / "data/claude-sessions"))
+
+    async def test_only_adapter_reported_settings_are_attributed_to_the_session(self):
+        reply = {"sessionId": "reported", "configOptions": [
+            {"category": "model", "currentValue": "claude-opus"},
+            {"category": "thought_level", "currentValue": "high"}]}
+        with mock.patch.object(self.runtime, "request", return_value=reply) as requested:
+            session = await self.runtime.start_thread("/unused", model="sonnet", effort="ultra")
+        self.assertNotIn("effort", requested.await_args.args[1]["_meta"]["claudeCode"]["options"])
+        self.assertEqual((session["model"], session["reasoningEffort"]), ("claude-opus", "high"))
+        with mock.patch.object(self.runtime, "request", return_value={"sessionId":"older", "models":{"currentModelId":"opus"}}):
+            self.assertEqual((await self.runtime.start_thread("/unused", model="sonnet"))["model"], "opus")
 
     async def test_tool_call_goes_back_to_the_assistant_and_the_answer_returns(self):
         thread = (await self.runtime.start_thread("/unused", lane="listener", dynamic_tools=[TOOL]))["thread"]["id"]
@@ -184,9 +197,20 @@ class ConfiguredRoutes(Isolated):
             "work": {"provider": "openai", "model": "x"}, "overview": {"provider": "claude", "model": "sonnet"}}})
         self.assertEqual(rc.connectors()["model_routes"], {"listener": {"provider": "claude", "model": "sonnet", "adapter": "/opt/acp/index.js"}})
         self.assertEqual(rc.assistant_route("listener")["provider"], "claude")
-        self.assertEqual(rc.assistant_route("work"), {"provider": "codex", "model": "gpt-6.2-sol"})
+        self.assertEqual(rc.assistant_route("work"), {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"})
         self.write({"model_routes": {"work": {"provider": "claude", "model": "sonnet\n"}}})
         self.assertNotIn("model_routes", rc.connectors())
+
+    def test_user_settings_per_lane_and_provider(self):
+        self.write({"codex_work_model": "gpt-6.2-sol", "model_routes": {
+            "work": {"provider": "codex", "model": "gpt-6.3-astra", "effort": "ultra"},
+            "listener": {"provider": "claude", "model": "sonnet", "effort": "ultra"}}})
+        self.assertEqual(rc.assistant_route("work"), {"provider":"codex", "model":"gpt-6.3-astra", "effort":"ultra"})
+        self.assertEqual(rc.assistant_route("listener"), {"provider":"claude", "model":"sonnet"})
+        self.write({"model_routes": {"work": {"provider":"codex", "effort":"persistent"},
+                                    "listener": {"provider":"codex", "effort":"low"}}})
+        self.assertEqual(rc.assistant_route("work"), {"provider":"codex", "model":None, "effort":"persistent"})
+        self.assertEqual(rc.assistant_route("listener"), {"provider":"codex", "model":rc.model_for("listener"), "effort":"low"})
 
     def test_read_only_mcp_servers_are_validated_and_off_by_default(self):
         self.write({})
@@ -207,12 +231,96 @@ class ConfiguredRoutes(Isolated):
         self.assertFalse([p.name for p in native.glob("*.swift") if "claude" in p.read_text(encoding="utf-8").lower()])
 
 
+class MixedRoutes(Isolated):
+    async def run_routes(self, listener, *, missing_work=False):
+        from tests.test_assistant_runtime import FakeAppServer, fake_members
+        work = "codex" if listener == "claude" else "claude"
+        missing = work if missing_work else listener
+        names = {"codex":"Codex", "claude":"Claude Code"}
+        choices = {"codex":{"provider":"codex", "model":"gpt-6.3-astra", "effort":"ultra"},
+                   "claude":{"provider":"claude", "model":"sonnet", "effort":"high"}}
+        (self.root / "data").mkdir(exist_ok=True)
+        (self.root / "data/connectors.json").write_text(json.dumps({"schema":1, "model_routes":{
+            "listener":choices[listener], "work":choices[work]}}))
+        fake = FakeAppServer()
+        probes = []
+
+        def factory(provider):
+            def agent(**options):
+                probes.append(provider)
+                if provider == missing:
+                    raise RuntimeErrorCode(provider + "_not_installed")
+                if provider == "codex":
+                    return fake_members(fake)(**options)
+                return ClaudeAcpRuntime(command=[sys.executable, FAKE], **options)
+            return agent
+
+        store = AssistantStore(self.root / listener)
+        fallback = mock.AsyncMock(return_value={"text":"仅依据会议作答"})
+        service = AssistantRuntime(store, self.root, output_root=self.root / "outputs",
+                                   runtime_factory=factory("codex"), claude_factory=factory("claude"),
+                                   overview_key="fake-key", answer_call=fallback)
+        service._schedule_overview = lambda *a, **kw: None
+        service.wait_batch_seconds = .03
+        try:
+            state = (await service.bind("w", {"cache_id":"mixed"}))["state"]
+            self.assertEqual(state["engine"], "bailian" if missing_work else "codex")
+            self.assertIn(names[missing], service.runtime_message)
+            self.assertFalse(state["proactive"])
+            await service.cmd_context("w", {"meeting_state":"recording", "segments":[
+                {"id":"s1","text":"预算下周定","final":True,"revision":1}]})
+            before = probes.count(missing)
+            await service.cmd_send("w", {"text":"预算什么时候定？"})
+            async with asyncio.timeout(10):
+                while not any(r["kind"] == "work" and r["status"] == "completed" for r in store.tasks("w")):
+                    await asyncio.sleep(.01)
+            self.assertEqual(probes.count(missing), before, "a send must not re-probe a missing agent")
+            if missing_work:
+                fallback.assert_awaited_once()
+                self.assertNotIn(names[listener], service.runtime_message)
+                return
+            fallback.assert_not_awaited()
+            runtime = service.runtime
+            request = {"id":"enable", "workspace_id":"w", "method":"proactive", "params":{"enabled":True}}
+            reply = await service.dispatch(request)
+            self.assertEqual(reply["error"]["code"], "listener_unavailable")
+            self.assertIn(names[listener] + " 旁听", reply["error"]["message"])
+            self.assertFalse((await service.cmd_snapshot("w", {}))["proactive"])
+            missing = None
+            self.assertTrue((await service.dispatch(request))["ok"])
+            self.assertIs(service.runtime, runtime)
+            self.assertTrue(runtime.listener_ready)
+            self.assertTrue((await service.cmd_snapshot("w", {}))["proactive"])
+            async with asyncio.timeout(10):
+                while not any(r["kind"] == "chat" and r["thread_id"] for r in store.tasks("w")):
+                    await asyncio.sleep(.01)
+            self.assertEqual((fake.thread_options[0]["model"], fake.thread_options[0]["effort"]), ("gpt-6.3-astra", "ultra"))
+            options = self.sessions()[0]["meta"]["claudeCode"]["options"]
+            self.assertEqual((options["model"],options["effort"]), ("sonnet","high"))
+            self.assertEqual("Bash" in options["tools"], work == "claude")
+            fallback.assert_not_awaited()
+        finally:
+            await service.shutdown()
+            store.close()
+
+    async def test_codex_keeps_work_when_claude_listener_fails_and_recovers(self):
+        await self.run_routes("claude")
+
+    async def test_claude_keeps_work_when_codex_listener_fails_and_recovers(self):
+        await self.run_routes("codex")
+
+    async def test_only_failed_work_uses_the_existing_answer_fallback(self):
+        for listener in ("codex", "claude"):
+            with self.subTest(listener=listener):
+                await self.run_routes(listener, missing_work=True)
+
+
 class AssistantOnClaude(Isolated):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         (self.root / "data").mkdir()
         (self.root / "data/connectors.json").write_text(json.dumps({"schema": 1, "model_routes": {
-            "listener": {"provider": "claude", "model": "sonnet"}, "work": {"provider": "claude", "model": "haiku"}},
+            "listener": {"provider": "claude", "model": "sonnet"}, "work": {"provider": "claude", "model": "haiku", "effort":"high"}},
             "read_only_mcp_servers": {"lookup": LOOKUP}}))
         self.store = AssistantStore(self.root / "store")
 
@@ -246,6 +354,7 @@ class AssistantOnClaude(Isolated):
         self.assertEqual(self.service.runtime_message, "Claude Code 已连接")
         work = self.sessions()[-1]["meta"]["claudeCode"]["options"]
         self.assertEqual(work["model"], "haiku")
+        self.assertEqual(work["effort"], "high")
         self.assertIn("Bash", work["tools"])
         answer = [m["text"] for m in self.store.messages("w") if m["role"] == "assistant"][-1]
         self.assertIn("预算下周定", answer)
@@ -265,6 +374,7 @@ class AssistantOnClaude(Isolated):
         self.assertIn("旁听", listener["meta"]["systemPrompt"])
         self.assertEqual(listener["meta"]["claudeCode"]["options"]["tools"], READ_TOOLS)
         self.assertEqual(listener["meta"]["claudeCode"]["options"]["model"], "sonnet")
+        self.assertNotIn("effort", listener["meta"]["claudeCode"]["options"])
         self.assertIn("mcp__zaichang__say", listener["tools"])
         self.assertIn("mcp__lookup__find", listener["tools"])
 

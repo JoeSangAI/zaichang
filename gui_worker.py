@@ -182,7 +182,12 @@ def main():
     if sys.argv[1:]:
         if sys.argv[1:] not in (['--candidate-repair'],['--candidate-nightly']):raise ValueError('candidate_revision_invalid')
         CANDIDATE=Path(__file__).resolve().parent/('native/nightly-build/会议采集候选.app/Contents/MacOS/MeetingCapture' if sys.argv[1:]==['--candidate-nightly'] else 'native/candidate-repair-build/会议采集候选.app/Contents/MacOS/MeetingCapture')
-    lock=single_instance(Path(tempfile.gettempdir())/("joesang-meeting-worker-"+str(os.getuid())+".lock"))
+    lock_path=Path(tempfile.gettempdir())/("joesang-meeting-worker-"+str(os.getuid())+".lock")
+    with single_instance(lock_path):
+        return _run_worker()
+
+
+def _run_worker():
     request=json.loads(sys.stdin.readline())
     if request.get('mode')=='prepare':
         from model_standby import ModelStandby

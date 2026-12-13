@@ -274,6 +274,13 @@ def main():
         parser.error('真实试验必须在本人交互终端确认，不能后台启动。')
     try: instance_lock = single_instance()
     except ValueError as e: parser.error(str(e))
+    try:
+        return _confirm_trial(parser, args)
+    finally:
+        instance_lock.close()
+
+
+def _confirm_trial(parser, args):
     description = subprocess.run([str(NATIVE), '--describe', args.bundle], capture_output=True, text=True, check=True)
     info = json.loads(description.stdout)
     if not info.get('pids'):

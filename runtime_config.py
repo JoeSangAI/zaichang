@@ -4,6 +4,29 @@ import re
 from pathlib import Path
 
 
+def memory_environment():
+    return any(key in os.environ for key in ('MEMORY_ENGINE_URL', 'MEMORY_ENGINE_TOKEN', 'MEMORY_ENGINE_TOKEN_FILE',
+                                              'MEMORY_ENGINE_INSTANCE'))
+
+
+def valid_memory_instance(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'[0-9a-f]{64}', value))
+
+
+def memory_configured():
+    """Even partial configuration selects restricted mode. Never fall back on failure."""
+    return memory_environment() or 'memory_engine' in connectors()
+
+
+def memory_endpoint(url):
+    if not isinstance(url, str):
+        return None
+    match = re.fullmatch(r'http://(localhost|127\.0\.0\.1|\[::1\])(?::([1-9][0-9]{0,4}))?/api/memory', url)
+    if not match or int(match[2] or 80) > 65535:
+        return None
+    return url.replace('localhost', '127.0.0.1')
+
+
 def data_root(environment=None):
     env = os.environ if environment is None else environment
     value = env.get('ZAICHANG_DATA_ROOT', '')
@@ -25,8 +48,8 @@ MODEL_ROUTES = {
     'title':        {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
     'minutes':      {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
     'translation':  {'provider': 'dashscope', 'model': 'deepseek-v4.1-flash'},
-    'listener':     {'provider': 'codex', 'model': 'gpt-6.1-terra'},
-    'work':         {'provider': 'codex', 'model': 'gpt-6.1-terra'},
+    'listener':     {'provider': 'codex', 'model': 'gpt-6.1-terra', 'effort': 'medium'},
+    'work':         {'provider': 'codex', 'model': None, 'effort': None},
 }
 # Recordings remember the ASR model they were made with. Every model ever used for live ASR stays listed so
 # recordings made under it still recover and resume after the asr lane changes.
@@ -37,6 +60,10 @@ PREVIOUS_ASR_MODELS = ('qwen-audio-3.0-asr-flash-streaming',)
 # Claude is never picked by 在场 itself: it runs only when the user's own connectors.json names it.
 ASSISTANT_LANES = ('listener', 'work')
 ASSISTANT_PROVIDERS = ('codex', 'claude')
+ASSISTANT_EFFORTS = {
+    'codex': ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'),
+    'claude': ('low', 'medium', 'high', 'xhigh', 'max'),
+}
 
 
 def model_for(lane):
@@ -129,10 +156,15 @@ def connectors():
             route = routes.get(lane)
             if not isinstance(route, dict) or route.get('provider') not in ASSISTANT_PROVIDERS:
                 continue
-            model = route.get('model')
-            if not (isinstance(model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', model)):
+            provider = route['provider']
+            model, effort = route.get('model'), route.get('effort')
+            entry = {'provider': provider}
+            if isinstance(model, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}', model):
+                entry['model'] = model
+            elif 'model' in route or provider != 'codex' or effort not in ASSISTANT_EFFORTS[provider]:
                 continue
-            entry = {'provider': route['provider'], 'model': model}
+            if effort in ASSISTANT_EFFORTS[provider]:
+                entry['effort'] = effort
             if route['provider'] == 'claude' and (adapter := path_value(route.get('adapter'))):
                 entry['adapter'] = adapter
             chosen[lane] = entry
@@ -147,6 +179,16 @@ def connectors():
                 result['archive'] = {'url': archive['url'].rstrip('/'), 'app_id': archive['app_id'].strip()}
         except ValueError:
             pass
+    if 'memory_engine' in value:
+        # Presence is significant even when invalid. Never retain a pasted token.
+        result['memory_engine'] = {}
+        memory = value['memory_engine']
+        if (isinstance(memory, dict) and set(memory) - {'instance'} == {'url', 'token_file'}
+                and ('instance' not in memory or valid_memory_instance(memory['instance']))
+                and (url := memory_endpoint(memory['url'])) and (token_file := path_value(memory['token_file']))):
+            result['memory_engine'] = dict(url=url, token_file=token_file)
+            if 'instance' in memory:
+                result['memory_engine']['instance'] = memory['instance']
     ontology = value.get('ontology')
     if isinstance(ontology, str):
         ontology = {'url': ontology}
@@ -194,10 +236,13 @@ def assistant_route(lane, config=None):
     """The listener or work lane: the user's own model_routes entry, else the built-in one.
     An older `codex_work_model` still names the work model while work stays on Codex."""
     config = connectors() if config is None else config
-    route = config.get('model_routes', {}).get(lane)
-    if route:
-        return dict(route)
+    chosen = config.get('model_routes', {}).get(lane)
+    if chosen and chosen['provider'] != MODEL_ROUTES[lane]['provider']:
+        return dict(chosen)
     route = dict(MODEL_ROUTES[lane])
-    if lane == 'work' and route['provider'] == 'codex' and config.get('codex_work_model'):
+    if lane == 'work' and config.get('codex_work_model') and 'model' not in (chosen or {}):
         route['model'] = config['codex_work_model']
+        route['effort'] = 'medium'
+    if chosen:
+        route.update(chosen)
     return route

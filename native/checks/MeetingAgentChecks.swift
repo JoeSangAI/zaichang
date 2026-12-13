@@ -210,9 +210,21 @@ import SQLite3
               (transcriptPane?.bounds.width ?? 0) >= 300, "narrow_explicit_sidebar_preserves_transcript_width")
     try snapshot("narrow")
     controller.newWorkspace()
+    if !live {
+        controller.panel.submit(text: "连接期间保留的提问")
+        try check(controller.panel.draftText == "连接期间保留的提问"
+                  && controller.panel.state["awaiting_response"] as? Bool != true,
+                  "binding_restores_draft_and_clears_sending")
+    }
     try wait { controller.workspaceID != first && controller.state["workspace_id"] as? String == controller.workspaceID }
     try check((controller.state["messages"] as? [[String: Any]] ?? []).isEmpty, "new_workspace_does_not_inherit_previous_chat")
     try wait { (controller.state["workspaces"] as? [[String:Any]] ?? []).contains{$0["id"] as? String == first} }
+    if !live {
+        controller.panel.submit(text: "离线拒绝后保留的提问")
+        try wait { controller.panel.draftText == "离线拒绝后保留的提问" }
+        try check(controller.panel.state["awaiting_response"] as? Bool != true &&
+                  controller.panel.state["activity"] as? String != "正在发送…", "send_error_clears_sending")
+    }
     controller.command("open_workspace",["workspace_id":first])
     try wait {controller.state["workspace_id"] as? String == first}
     try check(controller.workspaceID == first,"reopen_premeeting_conversation")
@@ -261,6 +273,9 @@ import SQLite3
     window.isReleasedWhenClosed = false
     defer { window.orderOut(nil) }
     let panel = MeetingAgentPanel(), host = window.contentView!
+    panel.submit(text: "未连接时保留的问题")
+    guard panel.draftText == "未连接时保留的问题", panel.state["awaiting_response"] as? Bool != true
+    else { throw Failure(code: "missing_command_preserves_draft") }
     host.addSubview(panel)
     let viewportWidth = panel.widthAnchor.constraint(equalToConstant: 370)
     NSLayoutConstraint.activate([viewportWidth, panel.leadingAnchor.constraint(equalTo: host.leadingAnchor), panel.trailingAnchor.constraint(equalTo: host.trailingAnchor), panel.topAnchor.constraint(equalTo: host.topAnchor), panel.bottomAnchor.constraint(equalTo: host.bottomAnchor)])

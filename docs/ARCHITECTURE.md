@@ -66,7 +66,11 @@ Swift 使用 macOS 音频接口采集麦克风与电脑声音，并按音轨持�
 
 App Server 使用本机 Codex 可用的模型、Skills 与 MCP 配置。Codex 桌面产品中可见的连接器，不自动等同于这个进程可调用的工具。
 
-小满的 Codex 旁听用 GPT-6.1 Terra Medium。用户交办和旁听交出的独立执行任务可用 `codex_work_model` 指定模型，推理强度为 Medium。
+小满的 Codex 旁听默认用 GPT-6.1 Terra Medium。用户交办和旁听交出的独立任务默认使用本机 Codex 在新建线程时选择的模型和推理强度，服务档位仍为 `default`。原有 `codex_work_model` 配置保留指定模型和 Medium 强度。
+
+`connectors.json` 中的 `model_routes.listener` 和 `model_routes.work` 可分别指定 `provider`、`model` 和 `effort`。明确指定的工作模型优先于 `codex_work_model`。Codex 可以只覆盖推理强度，Claude 需明确指定模型。Claude 的 ACP 适配器接受 `low`、`medium`、`high`、`xhigh`、`max`，可用档位取决于模型。未获得适配器确认时，日志中的实际模型和推理强度留空。
+
+若旁听和工作使用不同的服务，旁听连接失败时，提问继续使用原工作服务。检查连接后重新开启旁听即可单独重试。仅工作服务不可用时，仍按已有设置由百炼依据会议文字回答，离线模式不连接任何服务。
 
 所有模型选择集中在一张表里：Python 侧是 `runtime_config.py` 的 `MODEL_ROUTES`，Swift 侧是 `native/RuntimeConfiguration.swift` 的 `ModelRoutes`，两边用同样的用途名（asr、coarse_audio、overview、title、minutes、translation、listener、work），每项是服务方加模型。换模型或换服务方只改这一行；`tests/test_model_routes.py` 检查两边一致。换掉实时转写模型时，把旧模型名留在 `PREVIOUS_ASR_MODELS` / `previousASRModels` 里，旧录音才能继续恢复与续录。
 
@@ -123,6 +127,7 @@ Python 回归位于 `tests/`，原生检查位于 `native/checks/`。`scripts/of
 | `general_terms` | 通用写法文件，读取 `## 转写词表` |
 | `people_terms` | 人员写法文件，同格式；不自动确认声音身份 |
 | `people_loader` | 用户信任的本机 Python 模块，显式配置后才执行；须提供 `load_people(root: Path) -> list[dict]`，root 为 `project_roots` 第一项 |
+| `memory_engine` | 本机统一记忆服务。只接受完整的 `url` 和 `token_file` 路径，优先于 `ontology`。见下文 |
 | `ontology` | 本机已有的人物/机构/项目清单服务，写网址字符串，或 `{ "url": "http://127.0.0.1:8766/api/ontology", "snapshot": "~/path/ontology-snapshot.json" }`。只接受本机地址（127.0.0.1、localhost、::1）的 http；`snapshot` 为服务连不上时读取的导出文件，可省略。协议见下文 |
 | `archive` | `{ "url": "http://127.0.0.1:18766", "app_id": "example-archive" }`，可选归档服务接口 |
 | `agent_bridge` | 既有桥接维护脚本的可选参数：`tunnel_id`、`key_file`（仅路径）、`mcp_server`（脚本路径）；普通本机 MCP 注册不需要。该维护脚本不随公开版导出 |
@@ -136,14 +141,44 @@ Python 回归位于 `tests/`，原生检查位于 `native/checks/`。`scripts/of
 
 术语解析器内置于 `shared_terms.py`，不加载外部 Skill。层级优先级为项目、人物、通用；项目选择最近的所属词表，只有本场项目层登记的精确误识（以及下文本体条目自己登记的误识）可用于纠正，冲突保留原文。应用没有 learn/forget 写入口。
 
-### 可选本体服务协议
+### 本机统一记忆服务
 
-`ontology_source.py` 实现。配置 `ontology` 后：
+本机中心可独立运行，也可由工作台提供。在中心为在场单独授权读取所需词条。回传本人确认的错听纠正需另获写入授权。图形应用将 `speech.json` 的 `memory_engine` 合并到数据目录的 `connectors.json`，保留已有字段。下面是示例配置，地址和令牌文件路径按实际情况替换。
+
+```json
+{
+  "schema": 1,
+  "memory_engine": {
+    "url": "http://127.0.0.1:8766/api/memory",
+    "token_file": "~/.config/zaichang/memory-token"
+  }
+}
+```
+
+`memory_engine` 需要这两个字段，另可包含中心签发的 `instance`（64 位小写十六进制指纹）。保留原指纹，缺少必填项、指纹无效、多写字段或写入令牌正文都会拒绝连接。服务地址必须完整。只允许 HTTP、固定路径和回环地址 `127.0.0.1`、`[::1]`、`localhost`（按 IPv4 回环连接）。不接受账号、查询串、片段、重定向，不经过代理。
+
+令牌使用 32 至 256 个英文字母、数字或 `._~-` 中的字符。令牌文件须归当前用户所有、权限为 `0600`，不允许软链接或硬链接。文件内只放令牌，末尾可有一次换行。每次请求都重新检查文件和读取令牌。轮换时替换原文件，撤销时在中心吊销令牌，删除文件可立即阻止本机后续请求。
+
+命令行也可通过启动环境提供 `MEMORY_ENGINE_URL` 和 `MEMORY_ENGINE_TOKEN_FILE`（绝对路径），或用 `MEMORY_ENGINE_TOKEN` 代替后者。两种令牌来源不能同时设置。实例指纹对应 `MEMORY_ENGINE_INSTANCE`。任意一个变量存在，都会覆盖整个 `memory_engine` 配置，缺失的值不会从文件配置补齐。别把令牌写入项目文件、命令行参数或 `connectors.json`。只在终端设置环境变量不会影响已启动的图形应用。
+
+配置不齐、服务离线或鉴权失败时，人物查询显示不可用，转写与本地保存继续。选人和词表不会改读旧接口、快照、本机加载器或文件词表。移除上述环境变量和 `memory_engine` 字段并重启应用后恢复下节的旧配置。可在同一环境运行 `python3 -B ontology_source.py --status` 查看来源、条目数和待发送数，成功时来源为 `memory`。
+
+在场通过 HTTP POST 发送 JSON 请求 `{"version":"1.0","op":"terms","request_id":"<一次请求的编号>","args":{"kinds":["subject","project"]}}`。服务返回相同版本、请求编号、`ok` 及成功时的 `data` 或失败时的 `error.code`、`error.retryable`。
+
+未绑定的配置继续使用 `Authorization: Bearer <token>`。绑定后发送 `Authorization: Memory-Bound <token>` 和 `X-Memory-Instance`，回执必须有且只有一个同值指纹，旧服务拒绝时不会降级重试。纠错只发往原地址、原实例，换令牌不改变归属。切换前应先在原连接完成待发纠错，避免把未绑定的地址复用于另一个中心。
+
+- `terms` 一次读取所需的主体和项目，选人只请求主体。消费 `data.items` 中的编号、名称、类型、别名、错听写法、机构和角色，以及 `data.redirects` 中可见的旧编号映射。选人来源标为 `memory:person:<哈希>`，不需要原始文件路径。候选仍需本人手动确认。
+- `correct` 在本地保存姓名后异步发送。`args.correction` 沿用下节的纠错记录，内外层 `request_id` 相同。完整来源标识超过 160 个字符时，改用 `zaichang:` 加完整来源标识的 SHA-256。首次发送前固定请求体，收到 HTTP 200 且 `data.batch`、`data.item.id`、`data.item.kind` 和 `data.created` 校验通过后确认送达。`created=false` 表示服务已接收过这次操作。
+- 断线时保留已确认的人物引用和纠错操作。服务恢复并获准写入后，使用 `python3 -B ontology_source.py --deliver` 重试。仅凭本人确认的引用及可见编号解析目标，不按姓名猜测。已知写法无需发送。明确的不可重试业务拒绝（例如 `CONFLICT`）停止重发。401、403 或 HTTP 200 的 `FORBIDDEN` 均保留队列，重复字段和自相矛盾的回执不能清除记录。统一记忆的待发更正保存在 `memory-outbox.json` 中，原有本体服务仍用 `ontology-outbox.json`。两个队列相互隔离，已指定地址的记录不会自动改投其他地址。
+
+### 兼容原有本体服务
+
+未设置统一记忆服务时，`ontology_source.py` 继续使用 `connectors.json` 中的 `ontology` 配置。
 
 - **读：** `GET {url}?kind=subject` 与 `GET {url}?kind=project`，返回 `{"items":[...],"redirects":{...}}`。条目用到 `id`、`kind`、`name`、`type`（`person` / `organization` 等）、`aliases`、`misrecognitions`、`organization` 或 `organization_id`、`role`、`provenance[].path`。每次读取超时 1 秒，不走系统代理；失败时读 `snapshot`，再失败就退回 `people_loader` 与术语表，录音和转写不等待。
 - **选人：** 人物候选改为本体里 `type` 为 `person` 的主体，按姓名、别名、错听写法搜索，所属机构显示在姓名旁；候选 `id` 为 `person:` 加本体编号的哈希，`evidence` 为条目出处文件。仍须用户亲手选择并确认，声音和说话人通道不会自动绑到任何主体。
 - **写法：** 主体与项目的名字、别名、错听进入人物层词表。整理时只加入本场原文里出现过的条目，错听按精确写法纠正、冲突保留原文；标题背景加入本场提到的本体项目名与错听写法。
-- **送回：** `queue_misrecognition` / `deliver`（或 `python3 ontology_source.py --report-misrecognition JSON` / `--deliver`）把“主人把某个错听词改成某条目的正名”作为 owner 记录 POST 到 `{url}`：先 GET `?id=` 取当前完整 `misrecognitions`，追加后整份写回，`evidence` 为 `{"ref":"zaichang:<会议>#<操作编号>","quote":"<操作描述>"}`，`request_id` 同 ref。记录先存 `<数据目录>/ontology-outbox.json`，固定后原样重发，服务以重复处理；已在列表里的写法不再发送。当前界面没有“把词改成正名”的操作，所以应用本身还不会调用它；改说话人名、确认人物都不会送回。
+- **送回：** `queue_misrecognition` / `deliver`（或 `python3 ontology_source.py --report-misrecognition JSON` / `--deliver`）把“主人把某个错听词改成某条目的正名”作为 owner 记录 POST 到 `{url}`：先 GET `?id=` 取当前完整 `misrecognitions`，追加后整份写回，`evidence` 为 `{"ref":"zaichang:<会议>#<操作编号>","quote":"<操作描述>"}`，`request_id` 同 ref。记录先存 `<数据目录>/ontology-outbox.json`，固定后原样重发，服务以重复处理；已在列表里的写法不再发送。只有手动关联到具体人物并确认有效错听写法时，才在本地姓名保存成功后送回。
 
 ### 可选归档服务协议
 

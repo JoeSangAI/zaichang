@@ -1,9 +1,9 @@
 """Optional read of a local ontology service: the one list of people, organizations and projects
 kept by another app on this Mac.
 
-Enabled only by `"ontology"` in the user's own connectors.json, and only for an http address on
-this Mac. Reads use a short timeout, then the snapshot file the user named; when both fail the
-caller keeps its existing sources, so recording and transcription never wait on this.
+MEMORY_ENGINE_URL / MEMORY_ENGINE_TOKEN select a restricted local service. Unavailable
+or invalid credentials never enable other sources. Without either setting, the legacy
+"ontology" connector and its optional snapshot continue to work as before.
 
 Nothing here binds a speaker channel or a voice to a subject. People found here are candidates the
 user must still pick and confirm.
@@ -18,15 +18,19 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from runtime_config import connectors, data_root
+from runtime_config import (connectors, data_root, memory_configured, memory_endpoint, memory_environment,
+                            valid_memory_instance)
 
 sys.dont_write_bytecode = True
 TIMEOUT = 1.0
@@ -34,7 +38,18 @@ POST_TIMEOUT = 5.0
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ITEMS = 20000
 OUTBOX = 'ontology-outbox.json'
-_OPENER = build_opener(ProxyHandler({}))  # loopback only: never through a proxy
+MEMORY_OUTBOX = 'memory-outbox.json'
+# 0.4.42 sends every pending "entries" body to its legacy endpoint.
+# Use a separate file and field so that even a restored copy cannot be mistaken for its queue.
+_OUTBOX_FIELDS = {OUTBOX: 'entries', MEMORY_OUTBOX: 'memory_entries'}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = build_opener(ProxyHandler({}), _NoRedirect())
 
 
 class OntologyUnavailable(Exception):
@@ -42,7 +57,21 @@ class OntologyUnavailable(Exception):
 
 
 def settings(config=None):
-    return (connectors() if config is None else config).get('ontology')
+    if memory_environment():
+        instance = os.environ.get('MEMORY_ENGINE_INSTANCE')
+        if instance is not None and not valid_memory_instance(instance):
+            return dict(memory=True, url=None)
+        return dict(memory=True, environment=True, url=memory_endpoint(os.environ.get('MEMORY_ENGINE_URL')),
+                    token_file=os.environ.get('MEMORY_ENGINE_TOKEN_FILE'), instance=instance)
+    config = connectors() if config is None else config
+    if 'memory_engine' in config:
+        memory = config['memory_engine']
+        if (not isinstance(memory, dict) or set(memory) - {'instance'} != {'url', 'token_file'}
+                or 'instance' in memory and not valid_memory_instance(memory['instance'])):
+            return dict(memory=True, url=None)
+        return dict(memory=True, url=memory_endpoint(memory['url']), token_file=memory['token_file'],
+                    instance=memory.get('instance'))
+    return config.get('ontology')
 
 
 def enabled(config=None):
@@ -84,6 +113,110 @@ def http_post(url, body, timeout=POST_TIMEOUT):
         return error.code, {}
 
 
+def _memory_token(cfg):
+    token = os.environ.get('MEMORY_ENGINE_TOKEN') if cfg.get('environment') else None
+    path = cfg.get('token_file')
+    if path is not None:
+        if token is not None or not isinstance(path, str) or not os.path.isabs(path) or '..' in Path(path).parts:
+            raise OntologyUnavailable('memory_configuration')
+        # Check the opened file itself, before reading. A symlink, hard link or FIFO
+        # must not be able to redirect this read or stall the recording worker.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 258):
+                raise OntologyUnavailable('memory_configuration')
+            token = os.read(fd, 259).decode('ascii')
+            if token.endswith('\n'):
+                token = token[:-1].removesuffix('\r')
+        finally:
+            os.close(fd)
+    if not token or not re.fullmatch(r'[A-Za-z0-9._~-]{32,256}', token):
+        raise OntologyUnavailable('memory_configuration')
+    return token
+
+
+class CorrectionRejected(Exception):
+    pass
+
+
+def _unique_fields(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise OntologyUnavailable('memory_invalid_response')
+    return value
+
+
+def _memory_call(cfg, op, args, request_id, timeout):
+    url = cfg['url']
+    instance = cfg.get('instance')
+    if not url or url != memory_endpoint(url) or (instance is not None and not valid_memory_instance(instance)):
+        raise OntologyUnavailable('memory_configuration')
+    try:
+        token = _memory_token(cfg)
+    except (OSError, ValueError, OntologyUnavailable):
+        raise OntologyUnavailable('memory_credential') from None
+    body = dict(version='1.0', op=op, request_id=request_id, args=args)
+    headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token}
+    if instance:
+        # A service without instance binding must reject this before applying a correction.
+        headers.update({'Authorization': 'Memory-Bound ' + token, 'X-Memory-Instance': instance})
+    request = Request(url, method='POST', data=json.dumps(body, ensure_ascii=False, sort_keys=True).encode(),
+                      headers=headers)
+    try:
+        response = _OPENER.open(request, timeout=timeout)
+    except HTTPError as error:
+        response = error
+    with response:
+        status = response.status
+        if status in (401, 403):
+            raise OntologyUnavailable('memory_denied')
+        if instance and response.headers.get_all('X-Memory-Instance', []) != [instance]:
+            raise OntologyUnavailable('memory_invalid_response')
+        raw = response.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES or 300 <= status < 400:
+        raise OntologyUnavailable('memory_invalid_response')
+    reply = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_fields)
+    if not isinstance(reply, dict) or reply.get('version') != '1.0' or reply.get('request_id') != request_id:
+        raise OntologyUnavailable('memory_invalid_response')
+    if status == 200 and reply.get('ok') is True and 'error' not in reply and isinstance(reply.get('data'), dict):
+        return reply['data']
+    error = reply.get('error')
+    if (reply.get('ok') is False and 'data' not in reply and isinstance(error, dict)
+            and error.get('retryable') is False and text(error.get('code'), 128)):
+        # Read-only grants return a matching FORBIDDEN even over HTTP 200. Only
+        # a definite business rejection can retire the owner's pending record.
+        code = error['code'].upper()
+        if code == 'FORBIDDEN':
+            raise OntologyUnavailable('memory_denied')
+        if (op == 'correct' and status in (200, 400, 404, 409, 422)
+                and code in ('INVALID_ARGUMENT', 'CONFLICT', 'NOT_FOUND', 'TOO_LARGE')):
+            raise CorrectionRejected()
+    raise OntologyUnavailable('memory_unavailable')
+
+
+def _memory_terms(cfg, kinds):
+    if not kinds or any(kind not in ('subject', 'project') for kind in kinds):
+        raise OntologyUnavailable('memory_invalid_kinds')
+    data = _memory_call(cfg, 'terms', dict(kinds=list(kinds)), uuid.uuid4().hex, TIMEOUT)
+    value = payload(data)
+    rows = value['items']
+    ids = {row['id'] for row in rows}
+    if (not isinstance(data['items'], list) or len(rows) != len(data['items'])
+            or len(ids) != len(rows) or any(row['kind'] not in kinds for row in rows)
+            or ids.intersection(value['redirects'])):
+        raise OntologyUnavailable('memory_invalid_terms')
+    # Keep the spelling projection only. Neither files nor private evidence are needed.
+    for index, row in enumerate(rows):
+        item = {key: row[key] for key in ('id', 'kind', 'name', 'type', 'organization', 'organization_id', 'role')
+                if text(row.get(key), 240)}
+        for key in ('aliases', 'misrecognitions'):
+            item[key] = texts(row.get(key), 240, maximum=1024)
+        rows[index] = item
+    return dict(items=rows, redirects=value['redirects'], origin='memory')
+
+
 def payload(value):
     if not isinstance(value, dict):
         raise OntologyUnavailable('ontology_invalid')
@@ -97,11 +230,27 @@ def payload(value):
     return dict(items=rows, redirects={k: v for k, v in redirects.items() if isinstance(k, str) and isinstance(v, str)})
 
 
+def _read_memory(cfg, kinds=('subject', 'project')):
+    """Return a private read plus at most one public recovery step. No writes or legacy probes."""
+    try:
+        return _memory_terms(cfg, tuple(kinds)), None
+    except OntologyUnavailable as exc:
+        if str(exc) == 'memory_configuration':
+            return None, '请核对本机中心为在场提供的连接配置。'
+        if str(exc) in ('memory_credential', 'memory_denied'):
+            return None, '请在本机中心确认给在场的词表读取授权。'
+    except Exception:
+        pass
+    return None, '请检查本机的中心记忆服务是否正常运行。'
+
+
 def read(kinds=('subject', 'project'), *, config=None, fetch=None):
     """{'items', 'redirects', 'origin'} for the given kinds, or None when disabled or unreachable."""
     cfg = settings(config)
     if not cfg:
         return None
+    if cfg.get('memory'):
+        return _read_memory(cfg, kinds)[0]
     fetch = fetch or http_get
     try:
         items, redirects = [], {}
@@ -149,7 +298,7 @@ def people(data, snapshot=None):
         if item.get('type') != 'person' or not (name := text(item['name'], 80)):
             continue
         identifier = reference_id(item['id'])
-        evidence = _evidence(item, snapshot)
+        evidence = ['memory:' + identifier] if data.get('origin') == 'memory' else _evidence(item, snapshot)
         if identifier in ids or not evidence:
             continue
         ids.add(identifier)
@@ -175,11 +324,16 @@ def term_owners(config=None, fetch=None):
 
     Rows carry `ontology` so callers can keep them out of prompts unless the meeting says them."""
     from shared_terms import valid_word
-    if not enabled(config):
+    cfg = settings(config)
+    if not cfg:
         return []
-    data = read(('subject', 'project'), config=config, fetch=fetch)
+    if cfg.get('memory'):
+        data, step = _read_memory(cfg)
+    else:
+        data, step = read(('subject', 'project'), config=config, fetch=fetch), None
     if data is None:
-        return [dict(path='ontology', layer='people', ontology='subject', rows=[], error='OntologyUnavailable')]
+        return [dict(path='ontology', layer='people', ontology='subject', rows=[], error='OntologyUnavailable',
+                     next_step=step)]
     owners = []
     for kind in ('subject', 'project'):
         rows, seen = [], {}
@@ -206,55 +360,81 @@ def term_owners(config=None, fetch=None):
 
 # ---- Owner corrections back to the ontology -------------------------------------------------
 
-def _outbox_path():
-    return data_root() / OUTBOX
-
-
-def _locked(update):
-    path = _outbox_path()
+def _locked(update, *, box=OUTBOX):
+    path = data_root() / box
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix('.lock'), 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            value = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
-        except (OSError, ValueError):
-            value = {}
-        entries = value.get('entries') if isinstance(value, dict) and isinstance(value.get('entries'), list) else []
+        entries = _read_queue(box)
         result = update(entries)
-        handle, temp = tempfile.mkstemp(dir=path.parent, prefix='.ontology-outbox-')
+        handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.stem}-')
         with os.fdopen(handle, 'w', encoding='utf-8') as stream:
-            json.dump(dict(schema=1, entries=entries), stream, ensure_ascii=False)
+            json.dump({'schema': 1, _OUTBOX_FIELDS[box]: entries}, stream, ensure_ascii=False)
         os.replace(temp, path)
         return result
 
 
-def pending():
-    """Queued corrections, read without creating or rewriting the outbox."""
+def _read_queue(box):
     try:
-        value = json.loads(_outbox_path().read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+        path = data_root() / box
+        if path.is_symlink():
+            raise OntologyUnavailable('outbox_unavailable')
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
         return []
-    entries = value.get('entries') if isinstance(value, dict) else None
-    return [dict(entry) for entry in entries if isinstance(entry, dict)] if isinstance(entries, list) else []
+    except (OSError, ValueError):
+        raise OntologyUnavailable('outbox_unavailable') from None
+    entries = value.get(_OUTBOX_FIELDS[box]) if isinstance(value, dict) else None
+    if (not isinstance(entries, list) or value.get('schema') != 1
+            or any(not isinstance(entry, dict) or not isinstance(entry.get('ref'), str)
+                   or ('memory_url' in entry) != (box == MEMORY_OUTBOX) for entry in entries)):
+        raise OntologyUnavailable('outbox_unavailable')
+    return entries
 
 
-def queue_misrecognition(item_id, heard, *, session, operation_id, quote, now=None, config=None):
+def pending():
+    """List both queues for diagnostics without creating, migrating or rewriting either one."""
+    return _read_queue(OUTBOX) + _read_queue(MEMORY_OUTBOX)
+
+
+def _memory_destination(cfg):
+    # A local routing key only. A bound queue never matches the plain URL.
+    url = cfg.get('url')
+    if not url:
+        return ''
+    return url + '#instance=' + cfg['instance'] if cfg.get('instance') else url
+
+
+def queue_misrecognition(item_id, heard, *, session, operation_id, quote, now=None, config=None, person=None):
     """Remember one owner correction (`heard` is how 在场 wrote the name of `item_id`).
     Queuing the same session operation again changes nothing."""
-    if not enabled(config):
+    cfg = settings(config)
+    if not cfg:
         return None
-    if not text(item_id, 240) or not text(heard, 64) or not text(quote, 2000):
+    if person is not None:
+        if not cfg.get('memory') or not isinstance(person, str) or not re.fullmatch('person:[0-9a-f]{20}', person):
+            raise ValueError('ontology_invalid_reference')
+    elif not text(item_id, 240):
+        raise ValueError('ontology_invalid_correction')
+    if not text(heard, 64) or not text(quote, 2000):
         raise ValueError('ontology_invalid_correction')
     if not text(session, 200) or not text(operation_id, 200):
         raise ValueError('ontology_invalid_correction')
     ref = f'zaichang:{session}#{operation_id}'
     entry = dict(ref=ref, item_id=item_id, heard=heard, quote=quote, at=int(time.time() if now is None else now))
 
+    if cfg.get('memory'):
+        # Keep the destination, never the credential. Token rotation is safe.
+        entry['memory_url'] = _memory_destination(cfg)
+        if person is not None:
+            entry['person'] = person
+
     def add(entries):
-        if not any(old.get('ref') == ref for old in entries):
+        if not any(old.get('ref') == ref and old.get('memory_url', False) == entry.get('memory_url', False)
+                   for old in entries):
             entries.append(entry)
         return ref
-    return _locked(add)
+    return _locked(add, box=MEMORY_OUTBOX if cfg.get('memory') else OUTBOX)
 
 
 def _record(entry, item):
@@ -268,16 +448,98 @@ def _record(entry, item):
                 evidence=[dict(ref=entry['ref'], quote=entry['quote'])], request_id=request_id)
 
 
+def _memory_target(data, entry):
+    redirects = data['redirects']
+    identifier = entry.get('item_id')
+    if 'person' in entry:
+        ids = {item['id'] for item in data['items'] if item.get('type') == 'person'} | set(redirects)
+        matches = [key for key in ids if reference_id(key) == entry['person']]
+        if len(matches) != 1:
+            return None
+        identifier = matches[0]
+    seen = set()
+    while identifier in redirects:
+        if identifier in seen:
+            return None
+        seen.add(identifier)
+        identifier = redirects[identifier]
+    for item in data['items']:
+        if item['id'] == identifier and ('person' not in entry or
+                                        (item['kind'] == 'subject' and item.get('type') == 'person')):
+            return item
+    return None
+
+
+def _deliver_memory(cfg):
+    destination = _memory_destination(cfg)
+    queued = _read_queue(MEMORY_OUTBOX)
+    outcomes = {entry['ref']: 'pending' for entry in queued}
+    if not destination or not queued:
+        return outcomes
+    queued = [entry for entry in queued if entry['memory_url'] == destination]
+    todo = {entry['ref']: entry for entry in queued if 'body' not in entry}
+    kinds = ('subject',) if all('person' in entry for entry in todo.values()) else ('subject', 'project')
+    try:
+        data = _memory_terms(cfg, kinds) if todo else None
+    except Exception:
+        data = None
+    if data is not None:
+        def prepare(entries):
+            for current in entries[:]:
+                entry = todo.get(current['ref'])
+                if current != entry:  # A concurrent delivery may have prepared this record.
+                    continue
+                item = _memory_target(data, entry)
+                if item is None:
+                    outcomes[entry['ref']] = 'unresolved'
+                    continue
+                body = _record(entry, item)
+                if body is None:
+                    outcomes[entry['ref']] = 'already_known'
+                    entries.remove(current)
+                else:
+                    current.update(body=body)
+                    entry.update(current)
+        # Persist the exact request before sending. A lost response or process restart
+        # must not cause a second read to construct a different operation.
+        _locked(prepare, box=MEMORY_OUTBOX)
+
+    completed = []
+    for entry in queued:
+        body = entry.get('body')
+        if not body:
+            continue
+        try:
+            receipt = _memory_call(cfg, 'correct', dict(correction=body), body['request_id'], POST_TIMEOUT)
+            item = receipt.get('item')
+            if (not text(receipt.get('batch'), 240) or not isinstance(receipt.get('created'), bool)
+                    or not isinstance(item, dict) or item.get('id') != body['id'] or item.get('kind') != body['kind']):
+                continue
+            outcomes[entry['ref']] = 'saved' if receipt['created'] else 'duplicate'
+        except CorrectionRejected:
+            outcomes[entry['ref']] = 'rejected'
+        except Exception:
+            break  # An outage should cost at most one write timeout per retry.
+        completed.append(entry)
+    if completed:
+        def acknowledge(entries):
+            entries[:] = [entry for entry in entries if entry not in completed]
+        _locked(acknowledge, box=MEMORY_OUTBOX)
+    return outcomes
+
+
 def deliver(*, config=None, fetch=None, post=None):
     """Send queued corrections. Returns {ref: outcome}; an unreachable service keeps the entry
     for the next try and the exact same record is resent, so the service sees a duplicate."""
     cfg = settings(config)
     if not cfg:
         return {}
+    if cfg.get('memory'):
+        return _deliver_memory(cfg)
     fetch, post = fetch or http_get, post or http_post
     outcomes = {}
 
-    if not pending():
+    if not _read_queue(OUTBOX):
         return {}
 
     def run(entries):
@@ -319,10 +581,11 @@ def deliver(*, config=None, fetch=None, post=None):
     return outcomes
 
 
-def report_misrecognition(item_id, heard, *, session, operation_id, quote, config=None, fetch=None, post=None, now=None):
+def report_misrecognition(item_id, heard, *, session, operation_id, quote, config=None, fetch=None, post=None,
+                          now=None, person=None):
     """Queue and try to deliver at once. Local saving never depends on the outcome."""
     ref = queue_misrecognition(item_id, heard, session=session, operation_id=operation_id, quote=quote,
-                               now=now, config=config)
+                               now=now, config=config, person=person)
     if ref is None:
         return 'disabled'
     return deliver(config=config, fetch=fetch, post=post).get(ref, 'pending')
@@ -335,11 +598,18 @@ def resolve_reference(reference, heard=None, *, config=None, fetch=None):
     if not isinstance(reference, str) or not reference.startswith('person:'):
         return None
     data = read(('subject',), config=config, fetch=fetch)
-    found = [item for item in (data['items'] if data else [])
-             if item.get('type') == 'person' and reference_id(item['id']) == reference]
-    if len(found) != 1:
+    if not data:
         return None
-    item = found[0]
+    if data['origin'] == 'memory':
+        item = _memory_target(data, dict(person=reference))
+        if not item:
+            return None
+    else:
+        found = [item for item in data['items'] if item.get('type') == 'person'
+                 and reference_id(item['id']) == reference]
+        if len(found) != 1:
+            return None
+        item = found[0]
     known = [item['name'], *texts(item.get('aliases'), 240), *texts(item.get('misrecognitions'), 240, maximum=1024)]
     return 'already_known' if heard is not None and normalize(heard) in map(normalize, known) else item
 
@@ -364,7 +634,15 @@ def main():
         return 0
     value = json.loads(args.report_misrecognition)
     item_id = value.get('item_id')
-    if 'person' in value:  # the UI holds only the reference; find the entry it stands for
+    person = None
+    if 'person' in value and memory_configured():
+        # The user can confirm a previously displayed match while the service is offline.
+        person = value['person']
+        if not isinstance(person, str) or not re.fullmatch('person:[0-9a-f]{20}', person):
+            print(json.dumps(dict(schema=1, outcome='unresolved')))
+            return 1
+        item_id = None
+    elif 'person' in value:  # legacy connector resolves before enqueueing
         if not enabled():
             print(json.dumps(dict(schema=1, outcome='disabled')))
             return 0
@@ -377,10 +655,14 @@ def main():
             return 0
         item_id = item['id']
     outcome = report_misrecognition(item_id, value['heard'], session=value['session'],
-                                    operation_id=value['operation_id'], quote=value['quote'])
+                                    operation_id=value['operation_id'], quote=value['quote'], person=person)
     print(json.dumps(dict(schema=1, outcome=outcome), ensure_ascii=False))
     return 0 if outcome in ('saved', 'duplicate', 'already_known', 'pending', 'disabled') else 1
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except OntologyUnavailable:
+        print(json.dumps(dict(schema=1, outcome='outbox_unavailable')))
+        raise SystemExit(1)

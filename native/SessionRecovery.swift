@@ -27,7 +27,12 @@ struct CachedMeeting {
         }
         return hashes
     }
-    func events(includeAutomaticRefinement:Bool=true,includeCoarseRefinement:Bool=true)throws->[[String:Any]] {
+    /// Only journal records can seed a new capture lane. A displayed sentence
+    /// may include corrections, speaker projections, or text with no audio.
+    func replayEvents() throws -> [[String:Any]] {
+        try journalEvents(forReplay:true).events
+    }
+    private func journalEvents(forReplay:Bool) throws -> (events:[[String:Any]],hashes:[String:String]) {
         var timeline=TranscriptTimeline();var sourceHashes:[String:String]=[:]
         for track in tracks {
             let file=directory.appendingPathComponent(track+"-transcript.jsonl")
@@ -39,6 +44,15 @@ struct CachedMeeting {
                 guard let event=(try? JSONSerialization.jsonObject(with:Data(line))) as? [String:Any] else {
                     if index==lines.count-1,data.last != 10 {break};throw Failure(code:"cache_transcript_invalid")
                 }
+                if forReplay, event["type"] as? String=="segment" {
+                    // Older resume runs may already have appended a projection.
+                    // Skip it before revision comparison so the original survives.
+                    let flags=event["quality_flags"] as? [String] ?? []
+                    let id=event["segment_id"] as? String ?? ""
+                    guard event["track"] as? String==track,!id.hasPrefix("!"),
+                          !flags.contains("archive_text_only"),!flags.contains("companion_transcript"),
+                          event["coarse_refinement_applied"] as? Bool != true else {continue}
+                }
                 if event["type"] as? String=="asr_replay" {timeline.discard(Set(event["discard_segment_ids"] as? [String] ?? []))}
                 else if event["type"] as? String=="segment",let text=event["text"] as? String,text.utf8.count<=2*1024*1024,timeline.accepts(event) {
                     var safe=event;safe.removeValue(forKey:"identity_features");timeline.put(safe)
@@ -46,7 +60,10 @@ struct CachedMeeting {
                 guard timeline.records.count<=50_000 else{throw Failure(code:"cache_transcript_capacity")}
             }
         }
-        let original=timeline.orderedIDs.compactMap{timeline.records[$0]}
+        return (timeline.orderedIDs.compactMap{timeline.records[$0]},sourceHashes)
+    }
+    func events(includeAutomaticRefinement:Bool=true,includeCoarseRefinement:Bool=true)throws->[[String:Any]] {
+        let (original,sourceHashes)=try journalEvents(forReplay:false)
         let legacy=MeetingSpeakerReconciliation.apply(in:directory,cacheID:id,events:original,sourceHashes:sourceHashes)
         let refined=includeAutomaticRefinement ? SpeakerRefinementArtifact.loadApply(events:legacy,sourceHashes:sourceHashes,directory:directory,cacheID:id):legacy
         let projected:[[String:Any]]

@@ -4,6 +4,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import assistant_runtime
@@ -164,6 +165,7 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
+        self.enterContext(mock.patch("runtime_config.data_root", return_value=self.root))
         self.store = AssistantStore(self.root / "store")
         self.fake = FakeAppServer()
         self.emitted = []
@@ -379,6 +381,47 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
         legacy_quote = ctx["segments"][1]["text"]
         self.assertEqual(validate("0", legacy_quote, legacy), [{"segment_id": "0", "quote": legacy_quote}])
 
+    async def test_overview_does_not_reuse_a_late_answer_after_quality_changed(self):
+        self.overview_model.gate = asyncio.Event()
+        segment = {"id": "public-owl-1", "text": "不知道 纸鸮展台有没有办过夜间导览", "final": True}
+        await self.service.cmd_context(self.workspace_id, {"segments": [segment]})
+        await self.wait_until(lambda: bool(self.overview_model.calls))
+        await self.service.cmd_context(self.workspace_id, {"segments": [
+            {**segment, "quality_flags": ["audio_timing_mismatch"]}]})
+        self.overview_model.gate.set()
+        await self.wait_until(lambda: not self.service.task_workers)
+        row = self.store.db.execute("SELECT data_json,status FROM meeting_overview WHERE workspace_id=?",
+                                    (self.workspace_id,)).fetchone()
+        self.assertEqual(row["status"], "stale")
+        self.assertEqual(json.loads(row["data_json"])["current_topic"]["evidence"], [])
+        await self.service.cmd_overview(self.workspace_id, {"refresh": True})
+        await self.wait_until(lambda: not self.service.task_workers and not self.service.overview_timers)
+        row = self.store.db.execute("SELECT data_json,error FROM meeting_overview WHERE workspace_id=?",
+                                    (self.workspace_id,)).fetchone()
+        self.assertEqual(row["error"], "overview_no_reliable_evidence")
+        self.assertEqual(json.loads(row["data_json"])["current_topic"]["evidence"], [])
+        self.assertEqual(len(self.overview_model.calls), 1)
+
+    async def test_overview_text_check_is_scoped_and_rechecks_revisions(self):
+        segment = {"id": "public-owl-1", "text": "不知道 纸鸮展台有没有办过夜间导览", "final": True}
+        await self.service.cmd_context(self.workspace_id, {"segments": [segment]})
+        ctx = self.service.contexts[self.workspace_id]
+        live = ctx["segments"][0]
+        frozen = self.service._prepare_overview(self.workspace_id, ctx)
+        with mock.patch.object(assistant_runtime, "_overview_text_eligible",
+                               wraps=assistant_runtime._overview_text_eligible) as assess:
+            self.assertEqual(self.service._coverage(ctx), self.service._coverage(frozen))
+            assess.assert_not_called()
+            live["quality_flags"] = ["needs_review"]
+            self.assertFalse(self.service._coverage(ctx))
+            live.pop("quality_flags")
+            live["text"] = "不。"
+            live["checked_text"] = ("不。", True)
+            self.assertFalse(self.service._coverage(ctx))
+            assess.assert_called_once_with("不。")
+            self.assertTrue(self.service._coverage(frozen))
+            self.assertNotIn("checked_text", json.dumps(frozen))
+
     async def test_overview_indices_resolve_against_frozen_input_after_context_changes(self):
         quote = "概览必须保留精确原文证据。"
         frozen = {"overview_source_format": assistant_runtime.OVERVIEW_SOURCE_FORMAT,
@@ -418,6 +461,18 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def reopen_after_crash(self):
+        # Freeze the state before orderly teardown can reconcile it. The old
+        # service owns timers and workers until shutdown has actually returned.
+        directory = self.root / "restarted"
+        directory.mkdir()
+        with sqlite3.connect(directory / "assistant.sqlite3") as snapshot:
+            self.store.db.backup(snapshot)
+        snapshot.close()
+        await self.service.shutdown()
+        self.assertFalse(self.service.housekeeping or self.service.task_workers or self.service.overview_timers)
+        return AssistantStore(directory)
+
     async def test_overview_restart_marks_nonreplayable_task_interrupted(self):
         await self.service.cmd_context(self.workspace_id, {"title": "纸鸮展台", "segments": [
             {"id": "public-owl-1", "text": "不知道 纸鸮展台有没有办过夜间导览", "final": True}]})
@@ -426,8 +481,7 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                             source_refs=[source_hash], kind="overview")
         self.service._set_task(task_id, status="running", thread_id="lost-thread")
         self.service._set_overview_status(self.workspace_id, "running", None, source_hash)
-        self.store.close()
-        reopened = AssistantStore(self.root / "store")
+        reopened = await self.reopen_after_crash()
         recovered_runtime = FakeAppServer()
         offline = AssistantRuntime(reopened, self.root, output_root=self.root / "outputs", runtime_factory=fake_members(recovered_runtime))
         try:
@@ -457,7 +511,6 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await offline.shutdown()
             reopened.close()
-            self.service._closed = True
 
     async def test_latest_completed_overview_task_controls_restart_recovery(self):
         speech = "不知道 纸鸮展台有没有办过夜间导览"
@@ -470,10 +523,7 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.store.db.execute("UPDATE task SET status='completed',created=created+? WHERE id=?", (10, newer))
         self.service._set_task(older, status="completed")
         self.service._set_overview_status(self.workspace_id, "queued", None, "hash-b")
-        self.store.close()
-        self.service._closed = True
-
-        reopened = AssistantStore(self.root / "store")
+        reopened = await self.reopen_after_crash()
         recovered_runtime = FakeAppServer()
         recovered = AssistantRuntime(reopened, self.root, output_root=self.root / "outputs", runtime_factory=fake_members(recovered_runtime))
         try:
@@ -704,6 +754,33 @@ class AssistantRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_failure_details_never_enter_overview_or_command_response(self):
+        secret = "private-provider-detail"
+        self.overview_model.failure = secret
+        await self.service.cmd_context(self.workspace_id, {"segments": [
+            {"id": "public-owl-1", "text": "不知道 纸鸮展台有没有办过夜间导览", "final": True}]})
+        await self.wait_until(lambda: self.overview_model.calls and not self.service.task_workers)
+        state = await self.service.cmd_snapshot(self.workspace_id, {})
+        self.assertEqual(state["meeting_overview"]["status"], "failed")
+        self.assertNotIn(secret, json.dumps(state))
+        self.assertFalse(any(secret in str(r["error"]) for r in self.store.tasks(self.workspace_id)))
+        with mock.patch.object(self.service, "cmd_send", side_effect=OSError(secret)):
+            response = await self.service.dispatch({"id": "one", "method": "send", "workspace_id": self.workspace_id})
+        self.assertFalse(response["ok"])
+        self.assertNotIn(secret, json.dumps(response))
+
+    async def test_shutdown_closes_pending_threads_and_refuses_late_send(self):
+        self.fake.auto_complete = False
+        result = await self.service.cmd_send(self.workspace_id, {"text": "何川要交什么？"})
+        await self.wait_until(lambda: self.store.task(result["task_id"])["turn_id"])
+        await self.service.shutdown()
+        self.assertTrue(all(member.closed for member in self.fake.members))
+        self.assertFalse(self.service.runtime_threads or self.service.task_workers or self.service.housekeeping)
+        response = await self.service.dispatch({"id": "late", "method": "send", "workspace_id": self.workspace_id,
+                                                "params": {"text": "还有吗？"}})
+        self.assertFalse(response["ok"])
+        self.assertEqual(len([m for m in self.store.messages(self.workspace_id) if m["role"] == "user"]), 1)
 
     async def test_without_codex_questions_are_answered_on_bailian_and_codex_is_not_probed_each_time(self):
         starts, answers = [], []

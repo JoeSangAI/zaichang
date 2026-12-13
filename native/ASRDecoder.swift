@@ -11,6 +11,10 @@ final class Decoder {
     var sequence = 0
     var retainedOrder:[String]=[]
     var partials: [String: String] = [:]
+    // A lane switches task permanently on reconnect. Keep only the compact
+    // completed sentence numbers for the current task, even past payload eviction.
+    private var completedTask: String?
+    private var completed = IndexSet()
     func decode(_ object: [String: Any], task: String, track: String, session: String,
                 bundle: String, origin: Double, received: Double) throws -> [String: Any]? {
         guard let header = object["header"] as? [String: Any], header["task_id"] as? String == task else { throw Failure(code: "task_mismatch") }
@@ -18,16 +22,21 @@ final class Decoder {
         guard let payload = object["payload"] as? [String: Any],
               let output = payload["output"] as? [String: Any], let sentence = output["sentence"] as? [String: Any] else { throw Failure(code: "invalid_result") }
         if sentence["heartbeat"] as? Bool == true { return nil }
-        guard let sid = sentence["sentence_id"] as? Int, sid > 0,
-              let start = sentence["begin_time"] as? Double, start >= 0,
+        guard let sid = sentence["sentence_id"] as? Int, sid > 0, sid < Int.max,
+              let start = sentence["begin_time"] as? Double, start.isFinite, start >= 0, start < 1e11,
               let final = sentence["sentence_end"] as? Bool, let text = sentence["text"] as? String else { throw Failure(code: "invalid_sentence") }
         let end = sentence["end_time"] as? Double
-        guard !final || end != nil, end == nil || end! >= start else { throw Failure(code: "invalid_end_time") }
+        guard !final || end != nil, end == nil || (end!.isFinite && end! >= start && end! < 1e11) else { throw Failure(code: "invalid_end_time") }
         // Empty start/final packets are protocol activity, not recognized utterances.
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
+        // A late partial would re-enter the lane's replay discard list and
+        // tombstone the saved final on disconnect. Changed finals remain valid.
+        let key = task + ":" + String(sid)
+        if completedTask != task { completedTask = task; completed.removeAll() }
+        if !final && (completed.contains(sid) || (payloads[key] != nil && partials[key] == nil)) { return nil }
+        if final { completed.insert(sid) }
         let wordFingerprint=(sentence["words"] as? [[String:Any]]).flatMap{try? JSONSerialization.data(withJSONObject:$0,options:[.sortedKeys])}.flatMap{String(data:$0,encoding:.utf8)} ?? ""
         let fingerprint = wordFingerprint+"|"+"\(start)|\(end.map(String.init(describing:)) ?? "null")|\(final)|\(text)"
-        let key = task + ":" + String(sid)
         if payloads[key] == fingerprint { return nil }
         if payloads[key]==nil {retainedOrder.append(key)}
         while retainedOrder.count>200 {let old=retainedOrder.removeFirst();payloads.removeValue(forKey:old);revisions.removeValue(forKey:old);partials.removeValue(forKey:old)}

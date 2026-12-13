@@ -25,12 +25,13 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from codex_runtime import RuntimeErrorCode
-from runtime_config import data_root
+from runtime_config import ASSISTANT_EFFORTS, data_root
 
 HERE = Path(__file__).resolve().parent
 ADAPTER_ENTRY = "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
 # Anything that would move a turn off the user's own `claude` login: a key, a relay, or what a Claude Code above passed down.
-UNSET = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE")
+UNSET = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDECODE",
+         "MEMORY_ENGINE_TOKEN", "MEMORY_ENGINE_TOKEN_FILE")
 READ_TOOLS = ["Read", "Glob", "Grep", "WebSearch", "WebFetch"]
 WRITE_TOOLS = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
 SERVER = "zaichang"
@@ -259,8 +260,9 @@ class ClaudeAcpRuntime:
 
     # ---- threads and turns ----
     async def start_thread(self, cwd: str, *, lane: str = "work", dynamic_tools: list[dict] | None = None,
-                           developer_instructions: str | None = None, model: str | None = None, **_ignored):
-        """`_ignored`: Codex's sandbox, approval and effort. Here the lane decides Claude Code's own tools."""
+                           developer_instructions: str | None = None, model: str | None = None,
+                           effort: str | None = None, **_ignored):
+        """The lane decides Claude Code's own tools independently of Codex's sandbox and approval options."""
         token = secrets.token_urlsafe(18)
         servers = []
         if dynamic_tools:
@@ -277,6 +279,8 @@ class ClaudeAcpRuntime:
         options = {"tools": tools, "allowedTools": allowed,
                    "settingSources": [], "extraArgs": {"strict-mcp-config": None}, "persistSession": False,
                    "allowDangerouslySkipPermissions": False, "model": model or self.model}
+        if effort in ASSISTANT_EFFORTS["claude"]:
+            options["effort"] = effort
         meta = {"claudeCode": {"options": options}}
         if developer_instructions:
             # The listener needs only its own role; work keeps Claude Code's guidance for its file and shell tools.
@@ -290,7 +294,24 @@ class ClaudeAcpRuntime:
         if dynamic_tools:
             self.tokens[token] = session
         self.lanes[session] = lane
-        return {"thread": {"id": session}, "model": options["model"]}
+        # Some ACP versions only acknowledge a session ID. Never echo a requested
+        # setting as a confirmed one, or log free text from the agent.
+        reported = {"thread": {"id": session}}
+        configs = result.get("configOptions")
+        if isinstance(configs, list):
+            for entry in configs:
+                if not isinstance(entry, dict):
+                    continue
+                value = entry.get("currentValue")
+                if entry.get("category") == "model" and isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", value):
+                    reported["model"] = value
+                if entry.get("category") == "thought_level" and value in ASSISTANT_EFFORTS["claude"]:
+                    reported["reasoningEffort"] = value
+        models = result.get("models")
+        current = models.get("currentModelId") if isinstance(models, dict) else None
+        if isinstance(current, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", current):
+            reported.setdefault("model", current)
+        return reported
 
     async def start_turn(self, thread_id: str, text: str, *, execution_directory: str | None = None,
                          full_access: bool = False, **_ignored):

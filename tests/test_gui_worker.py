@@ -320,6 +320,27 @@ class IndependentCloudSessionContract(unittest.TestCase):
                 req['resume_upload_confirmed']=True;cfg=gui_worker.cloud_session_config(req);self.assertTrue(cfg['resumeUploadConfirmed']);self.assertEqual(cfg['session'],'local-session')
 
 class PackagedWorkerLock(unittest.TestCase):
+    def test_worker_releases_exclusive_lock_on_return_and_bad_input(self):
+        import io
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'worker.lock'
+            for line in ('{}', '{'):
+                with self.subTest(line=line), live_trial.single_instance(path) as handle, \
+                     patch.object(gui_worker, 'single_instance', return_value=handle), \
+                     patch.object(gui_worker.sys, 'argv', ['gui_worker.py']), \
+                     patch.object(gui_worker.sys, 'stdin', io.StringIO(line)), \
+                     patch.object(gui_worker, 'execute') as execute:
+                    if line == '{}':
+                        gui_worker.main()
+                        execute.assert_called_once_with({})
+                    else:
+                        with self.assertRaises(json.JSONDecodeError):
+                            gui_worker.main()
+                        execute.assert_not_called()
+                    self.assertTrue(handle.closed)
+                    with live_trial.single_instance(path):
+                        pass
+
     def test_worker_main_uses_user_temp_lock_without_bundle_writes(self):
         import io
         with tempfile.TemporaryDirectory() as folder:
@@ -729,23 +750,23 @@ raise SystemExit(3)
             binary.chmod(0o700)
             config={'session':session,'cache_id':cache_id}
             read_fd,write_fd=os.pipe();open_stdin=os.fdopen(read_fd,'r')
-            receipt_locked=threading.Event();release_receipt=threading.Event()
+            stopped_while_locked=threading.Event();release_receipt=threading.Event()
             original_write=gui_worker.write_control_receipt
             def blocked_write(path,receipt):
-                if receipt.get('last_event')=='recording_paused' and not receipt_locked.is_set():
-                    receipt_locked.set()
-                    if not release_receipt.wait(2):
-                        raise TimeoutError('test receipt lock release')
+                if receipt.get('last_event')=='recording_paused' and sender.ident is None:
+                    # Start timing at the paused receipt. A slow interpreter
+                    # launch must not consume the signal sender's waiting time.
+                    sender.start()
+                    if release_receipt.wait(2) and marker.exists():
+                        stopped_while_locked.set()
                 original_write(path,receipt)
             def send_signal_when_locked():
-                if receipt_locked.wait(3):
-                    os.kill(os.getpid(),signal.SIGINT)
-                    deadline=time.monotonic()+2
-                    while time.monotonic()<deadline and not marker.exists():
-                        time.sleep(.01)
-                    release_receipt.set()
+                os.kill(os.getpid(),signal.SIGINT)
+                deadline=time.monotonic()+2
+                while time.monotonic()<deadline and not marker.exists():
+                    time.sleep(.01)
+                release_receipt.set()
             sender=threading.Thread(target=send_signal_when_locked,daemon=True)
-            sender.start()
             try:
                 with patch.object(Path,'home',return_value=root), \
                      patch.object(gui_worker,'write_control_receipt',side_effect=blocked_write), \
@@ -754,6 +775,7 @@ raise SystemExit(3)
                      contextlib.redirect_stdout(io.StringIO()):
                     gui_worker.run_independent_session(config,binary,cloud=False)
                 self.assertTrue(marker.exists(),'watcher did not deliver queued signal stop')
+                self.assertTrue(stopped_while_locked.is_set(),'stop was not delivered within the two-second receipt lock')
                 receipt=json.loads((cache/'recording-control.json').read_text())
                 self.assertEqual(receipt['last_request']['source'],'signal')
                 self.assertEqual(receipt['last_request']['action'],'stop')
@@ -761,7 +783,8 @@ raise SystemExit(3)
                 release_receipt.set()
                 os.close(write_fd)
                 open_stdin.close()
-                sender.join(timeout=2)
+                if sender.ident is not None:
+                    sender.join(timeout=2)
 
     def test_control_receipt_reason_rejects_unstructured_content(self):
         event={'type':'recording_control_failed','session':'s','reason':'secret key=abc and transcript'}

@@ -23,7 +23,10 @@ enum FirstRunCodexProbe {
         guard let codex=searchPaths.map({$0+"/codex"}).first(where:{FileManager.default.isExecutableFile(atPath:$0)}) else{return .notInstalled}
         let child=Process();child.executableURL=URL(fileURLWithPath:codex);child.arguments=["login","status"]
         child.standardInput=FileHandle.nullDevice;child.standardOutput=FileHandle.nullDevice;child.standardError=FileHandle.nullDevice
-        var environment=ProcessInfo.processInfo.environment;environment["PATH"]=(searchPaths+[environment["PATH"] ?? ""]).joined(separator:":");child.environment=environment
+        var environment=ProcessInfo.processInfo.environment
+        environment.removeValue(forKey:"MEMORY_ENGINE_TOKEN")
+        environment.removeValue(forKey:"MEMORY_ENGINE_TOKEN_FILE")
+        environment["PATH"]=(searchPaths+[environment["PATH"] ?? ""]).joined(separator:":");child.environment=environment
         let finished=DispatchSemaphore(value:0);child.terminationHandler={_ in finished.signal()}
         do {try child.run()} catch {return .notInstalled}
         // A slow answer is not evidence of a missing login; the assistant panel reports the real state.
@@ -82,10 +85,11 @@ final class FirstRunGuide:NSObject {
         guard let owner,owner.window.attachedSheet==nil else{return}
         skipped=[];keyMessage.stringValue="";keyMessage.isHidden=true;owner.window.beginSheet(panel);panel.makeFirstResponder(keyField)
     }
+    private static let transcriptionNote="选择「先只录音」，音频保存在这台 Mac。开启转写后，音频会发送到百炼，转写和概览按你的百炼账户计费。"
     private func build() {
         panel.isReleasedWhenClosed=false;panel.backgroundColor=MeetingVisualStyle.surface
         let title=NSTextField(labelWithString:"开始用在场");title.font=MeetingVisualStyle.titleFont(22);title.textColor=MeetingVisualStyle.ink
-        let intro=wrapping("录音只存在这台 Mac。转文字和出概览用你自己的阿里云百炼密钥，一小时会议约 1 元。",size:13,color:MeetingVisualStyle.muted)
+        let intro=wrapping(Self.transcriptionNote,size:13,color:MeetingVisualStyle.muted)
         keyField.placeholderString="粘贴百炼 API 密钥";keyField.font = .systemFont(ofSize:13);keyField.bezelStyle = .roundedBezel;keyField.target=self;keyField.action=#selector(start)
         keyField.translatesAutoresizingMaskIntoConstraints=false;keyField.widthAnchor.constraint(equalToConstant:424).isActive=true
         keyMessage.font = .systemFont(ofSize:12);keyMessage.textColor=MeetingVisualStyle.accentText;keyMessage.isHidden=true
@@ -114,8 +118,8 @@ final class FirstRunGuide:NSObject {
     }
     func detail(_ kind:FirstRunStep.Kind)->String {
         switch kind {
-        case .transcription:return isDone(kind) ? "密钥已保存在这台 Mac。":"录音只存在这台 Mac。转文字和出概览用你自己的阿里云百炼密钥，一小时会议约 1 元。"
-        case .recording:return "第一次录音时，系统会问麦克风和电脑声音，两个都点「允许」，只问这一次。"
+        case .transcription:return isDone(kind) ? "密钥已保存在这台 Mac。":Self.transcriptionNote
+        case .recording:return "第一次录音时，macOS 可能会询问麦克风和电脑声音权限。请允许你要录制的声音来源。"
         }
     }
     /// "开始": an empty field means the key was saved earlier or is wanted later; anything typed must save.

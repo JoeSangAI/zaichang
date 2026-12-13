@@ -2,7 +2,7 @@
 from __future__ import annotations
 import json, os, sys, time, unicodedata
 from pathlib import Path
-from runtime_config import connectors
+from runtime_config import connectors, memory_configured, memory_environment
 sys.dont_write_bytecode = True
 HEADING = '## 转写词表'
 SEP, ITEM_SEP = '｜', '、'
@@ -105,7 +105,12 @@ def _read(path, layer):
 
 
 def compiled_owners(max_age=60.0):
-    config = connectors()
+    environment = memory_environment()
+    config = {} if environment else connectors()
+    if environment or 'memory_engine' in config:
+        # Avoid reading local people/project files or reusing another credential's cache.
+        import ontology_source
+        return ontology_source.term_owners(config)
     key = json.dumps(config, sort_keys=True)
     if len(_COMPILED) != 3 or _COMPILED[2] != key or _COMPILED[1] is None or time.monotonic() - _COMPILED[0] > max_age:
         paths = {}
@@ -264,6 +269,7 @@ def term_guide(project_dir=None,limit=TERM_LIMIT,*,project_dirs=None,text=None):
 TITLE_TERM_LIMIT=80
 
 def _root_names():
+    if memory_configured():return []
     names=[]
     for root in connectors().get('project_roots') or []:
         name=Path(root).name

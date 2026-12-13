@@ -73,6 +73,7 @@ class CodexRuntime:
             # Its own session, so close() can take every MCP server down with it.
             self.process = await asyncio.create_subprocess_exec(
                 self.executable, "app-server", "--listen", "stdio://", *self.args,
+                env={k: v for k, v in os.environ.items() if k not in ("MEMORY_ENGINE_TOKEN", "MEMORY_ENGINE_TOKEN_FILE")},
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024, start_new_session=True)
         except BlockingIOError as exc:
@@ -227,8 +228,8 @@ class CodexRuntime:
             params['model'] = model
         if effort is not None:
             params['config']['model_reasoning_effort'] = effort
-        if model is not None:
-            params['config']['service_tier'] = 'default'
+        # Inheriting a model or effort must not opt work into a different billing tier.
+        params['config']['service_tier'] = 'default'
         if dynamic_tools:
             if not self.experimental_api:
                 raise RuntimeErrorCode("dynamic_tools_require_experimental_api")
@@ -453,21 +454,35 @@ class LanePools:
 
     @property
     def closed(self) -> bool:
-        return any(pool.closed for pool in self.pools.values())
+        return self.pools[self.lanes["work"]].closed
+
+    @property
+    def listener_ready(self) -> bool:
+        return not self.pools[self.lanes["listener"]].closed
 
     @property
     def failure(self) -> str | None:
-        return next((pool.failure for pool in self.pools.values() if pool.failure), None)
+        return self.pools[self.lanes["work"]].failure
 
     async def start(self):
-        started = []
+        # Work determines whether answers need the existing fallback. A separate
+        # listener cannot take that healthy route down or borrow its provider.
         try:
-            for pool in self.pools.values():
-                await pool.start()
-                started.append(pool)
+            await self.pools[self.lanes["work"]].start()
+            await self.start_listener()
         except BaseException:
-            await asyncio.gather(*(pool.close() for pool in started), return_exceptions=True)
+            await self.close()
             raise
+
+    async def start_listener(self):
+        if not self.closed and not self.listener_ready:
+            pool = self.pools[self.lanes["listener"]]
+            try:
+                await pool.start()
+            except Exception:
+                # A failed probe leaves no session. A later explicit enable can
+                # retry this pool without replacing active work threads.
+                await pool.close()
 
     def threads(self) -> set[str]:
         return set().union(*(pool.threads() for pool in self.pools.values()))

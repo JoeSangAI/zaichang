@@ -1,14 +1,17 @@
 """Exercise optional integrations with user-owned temporary source files."""
+import asyncio
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import runtime_config
 import shared_terms
 import shared_people
 from assistant_runtime import AssistantRuntime
+from claude_runtime import ClaudeAcpRuntime
+from codex_runtime import CodexRuntime
 
 
 class ConnectorTests(unittest.TestCase):
@@ -56,6 +59,58 @@ class ConnectorTests(unittest.TestCase):
                     self.assertIn(config['context_hint'],prompt)
                     self.assertIn(str(project.parent),prompt)
                 self.assertNotIn(config['context_hint'],AssistantRuntime._overview_prompt(None, {}))
+
+    def test_multiline_guidance_stays_current_and_out_of_meeting_evidence(self):
+        config = dict(schema=1, project_roots=[str(self.root / 'docs')],
+                      context_hint='先看项目摘要。\n附件仅作背景。\n资料缺失时说明。')
+        self.write(config)
+        prompts = (AssistantRuntime._listener_prompt, AssistantRuntime._request_prompt, AssistantRuntime._worker_prompt)
+        before = [prompt() for prompt in prompts]
+        overview = AssistantRuntime._overview_prompt(None, {})
+        previous = config['context_hint']
+        current = '先看项目摘要，再看已确认的进度。\n附件仅作背景。\n资料缺失时说明哪一项待核对。'
+        config['context_hint'] = current
+        self.write(config)
+        expected = [text.replace(previous, current) for text in before]
+        self.assertTrue(all(text.count(current) == 1 for text in expected))
+        self.assertEqual([prompt() for prompt in prompts], expected)
+        # A valid, incomplete, or temporarily unavailable central service must not rewrite user guidance.
+        for connection in ({'url': 'http://127.0.0.1:8766/api/memory', 'token_file': str(self.root / 'credentials')}, {}):
+            self.write(dict(config, memory_engine=connection))
+            self.assertTrue(runtime_config.memory_configured())
+            self.assertEqual([prompt() for prompt in prompts], expected)
+            self.assertEqual(AssistantRuntime._overview_prompt(None, {}), overview)
+        self.assertNotIn(previous, overview)
+        self.path.unlink()
+        self.assertTrue(all(current not in prompt() for prompt in prompts))
+
+    def test_guidance_reaches_both_provider_protocols_without_service_secrets(self):
+        hint = '示例项目先读进度。\n原文单独核对。\n暂缺资料时说明。'
+        credential = str(self.root / 'private-token-file')
+        endpoint = 'http://127.0.0.1:8766/api/memory'
+        self.write(dict(schema=1, context_hint=hint, memory_engine=dict(url=endpoint, token_file=credential)))
+
+        async def verify():
+            codex, claude = CodexRuntime(), ClaudeAcpRuntime()
+            codex.request = AsyncMock(return_value={'thread': {'id': 'fixture'}})
+            claude.request = AsyncMock(return_value={'sessionId': 'fixture'})
+            for prompt, lane in ((AssistantRuntime._listener_prompt, 'listener'),
+                                 (AssistantRuntime._request_prompt, 'work'),
+                                 (AssistantRuntime._worker_prompt, 'work')):
+                instructions = prompt()
+                await codex.start_thread(str(self.root), developer_instructions=instructions)
+                await claude.start_thread(str(self.root), lane=lane, developer_instructions=instructions)
+                first = codex.request.await_args.args[1]
+                second = claude.request.await_args.args[1]
+                self.assertEqual(first['developerInstructions'], instructions)
+                self.assertEqual(second['_meta']['systemPrompt'],
+                                 instructions if lane == 'listener' else {'append': instructions})
+                for payload in first, second:
+                    encoded = json.dumps(payload, ensure_ascii=False)
+                    self.assertNotIn(credential, encoded)
+                    self.assertNotIn(endpoint, encoded)
+                    self.assertEqual(encoded.count(json.dumps(hint, ensure_ascii=False)[1:-1]), 1)
+        asyncio.run(verify())
 
     def test_removing_configuration_invalidates_cached_terms(self):
         config,project=self.fixture();self.write(config)

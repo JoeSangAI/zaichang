@@ -34,13 +34,14 @@ class LiveContract(unittest.TestCase):
         def confirm(prompt):
             order.append('explicit_start'); return '取消'
         with patch.object(live_trial,'NATIVE',native), patch.object(live_trial.sys,'argv',['trial','--bundle','selected-app']), \
-             patch.object(live_trial,'single_instance',return_value=Mock()), \
+             patch.object(live_trial,'single_instance',return_value=Mock()) as acquire, \
              patch.object(live_trial.sys.stdin,'isatty',return_value=True), \
              patch.object(live_trial.subprocess,'run',return_value=Mock(stdout='{"pids":[1]}')), \
              patch.object(live_trial.getpass,'getpass',side_effect=key), \
              patch('builtins.input',side_effect=confirm), patch.object(live_trial.subprocess,'Popen') as launch, \
              contextlib.redirect_stdout(io.StringIO()):
             live_trial.main()
+            acquire.return_value.close.assert_called_once_with()
             launch.assert_not_called()
         self.assertEqual(order,['hidden_key','explicit_start'])
 

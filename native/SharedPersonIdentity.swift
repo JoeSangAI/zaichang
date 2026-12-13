@@ -27,6 +27,7 @@ struct SharedPersonReference: Codable, Equatable {
         guard id.utf8.count==27,id.range(of:"^person:[0-9a-f]{20}$",options:.regularExpression) != nil,
               sharedPersonTextValid(name,limit:80),!evidence.isEmpty,evidence.count<=8,
               Set(evidence).count==evidence.count else{throw SharedPersonIdentityError.invalidData}
+        if evidence == ["memory:"+id] {return self}
         for path in evidence {
             guard sharedPersonTextValid(path,limit:2048),path.hasPrefix("/"),
                   !path.split(separator:"/",omittingEmptySubsequences:false).contains(".."),
@@ -128,7 +129,10 @@ final class SharedPersonIdentityService {
             DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now()+20,execute:deadline)
             let data=pipe.fileHandleForReading.readDataToEndOfFile();process.waitUntilExit();deadline.cancel()
             let object=(try? JSONSerialization.jsonObject(with:data.prefix(64*1024))) as? [String:Any]
-            let outcome=object?["outcome"] as? String ?? (object?["outcomes"] as? [String:String]).map{"\($0.count) sent"} ?? "none"
+            let outcome=object?["outcome"] as? String ?? (object?["outcomes"] as? [String:String]).map{values in
+                let delivered=values.values.filter{$0=="saved" || $0=="duplicate"}.count
+                return "\(delivered)/\(values.count) delivered"
+            } ?? "none"
             NSLog("zaichang-ontology: %@ status=%d outcome=%@",label,process.terminationStatus,outcome)
         }
     }

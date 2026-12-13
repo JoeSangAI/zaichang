@@ -1,8 +1,7 @@
 import Foundation
 import CoreFoundation
 
-// Shared by the UI and capture helper. There is one app, so one identity: the data path
-// is the only thing a child inherits, and only so tests can point it somewhere isolated.
+// Shared by the UI and capture helper. Tests can redirect the one app's data directory.
 enum RuntimeConfiguration {
     /// Where tools the user installed live; a GUI app does not inherit their shell's PATH.
     static var toolSearchPaths:[String] {
@@ -43,6 +42,8 @@ enum RuntimeConfiguration {
     static func pythonIsReady(_ path:String,timeout:TimeInterval=15)->Bool {
         let process=Process();process.executableURL=URL(fileURLWithPath:path);process.arguments=["-c","import certifi, numpy"]
         var environment=ProcessInfo.processInfo.environment
+        environment.removeValue(forKey:"MEMORY_ENGINE_TOKEN")
+        environment.removeValue(forKey:"MEMORY_ENGINE_TOKEN_FILE")
         for key in ["PYTHONPATH","PYTHONHOME","PYTHONSTARTUP"] {environment.removeValue(forKey:key)}
         environment["PYTHONDONTWRITEBYTECODE"]="1";process.environment=environment
         process.standardInput=FileHandle.nullDevice;process.standardOutput=FileHandle.nullDevice;process.standardError=FileHandle.nullDevice
@@ -85,10 +86,14 @@ enum RuntimeConfiguration {
         return (raw.hasSuffix("/") ? String(raw.dropLast()):raw,appID.trimmingCharacters(in:.whitespacesAndNewlines))
     }
     static var archiveEnabled:Bool {archiveConfiguration != nil}
-    /// A local ontology service ("ontology": a URL string or {"url":…,"snapshot":…}); shared_people.py
-    /// validates the address and falls back to the people loader when it cannot be read.
+    /// The Python connector validates the local service. A partial memory configuration
+    /// also selects restricted mode, so it can never expose legacy sources on failure.
     static var ontologyConfigured:Bool {
-        let value=connectors["ontology"]
+        let env=ProcessInfo.processInfo.environment
+        if ["MEMORY_ENGINE_URL","MEMORY_ENGINE_TOKEN","MEMORY_ENGINE_TOKEN_FILE","MEMORY_ENGINE_INSTANCE"].contains(where:{env[$0] != nil}) {return true}
+        let config=connectors
+        if config["memory_engine"] != nil {return true}
+        let value=config["ontology"]
         let url=(value as? String) ?? ((value as? [String:Any])?["url"] as? String)
         return url.map{!$0.isEmpty} ?? false
     }
@@ -159,6 +164,8 @@ enum AssistantProfile {
 /// runtime_config.py, which carries the same lanes for the Python side).
 enum ModelRoutes {
     struct Route:Equatable {let provider:String;let model:String}
+    // A nil setting leaves the choice with the user's agent at thread creation.
+    struct AssistantRoute:Equatable {let provider:String;let model:String?;let effort:String?}
     static let dashScopeHost="dashscope.aliyuncs.com"
     static let dashScopeChatURL=URL(string:"https://\(dashScopeHost)/compatible-mode/v1/chat/completions")!
     static let dashScopeRealtimeURL=URL(string:"wss://\(dashScopeHost)/api-ws/v1/inference/")!
@@ -168,8 +175,8 @@ enum ModelRoutes {
     static let title=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
     static let minutes=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
     static let translation=Route(provider:"dashscope",model:"deepseek-v4.1-flash")
-    static let listener=Route(provider:"codex",model:"gpt-6.1-terra")
-    static let work=Route(provider:"codex",model:"gpt-6.1-terra")
+    static let listener=AssistantRoute(provider:"codex",model:"gpt-6.1-terra",effort:"medium")
+    static let work=AssistantRoute(provider:"codex",model:nil,effort:nil)
     /// Recordings remember the ASR model they were made with. Every model ever used for live ASR stays listed so
     /// recordings made under it still recover and resume after the asr lane changes.
     static let previousASRModels:Set<String>=["qwen-audio-3.0-asr-flash-streaming"]

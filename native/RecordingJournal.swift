@@ -452,6 +452,31 @@ final class RecordingJournal {
         if consumer=="asr" {commitAfterTranscript(cursor);return}
         lock.lock();modelCommit=max(modelCommit,cursor);lock.unlock();requestCheckpoint()
     }
+    /// A crash may split a JSONL row at any byte, including just before
+    /// the delimiter. A complete object is already visible to cached readers.
+    private func prepareTranscriptTail(_ file:URL,appending count:Int) throws {
+        let previous=try Data(contentsOf:file)
+        guard !previous.isEmpty,previous.last != 10 else{return}
+        let position=previous.lastIndex(of:10).map{$0+1} ?? 0
+        let tail=Data(previous[position...])
+        let repair=try FileHandle(forWritingTo:file)
+        defer {try? repair.close()}
+        if (try? JSONSerialization.jsonObject(with:tail)) is [String:Any] {
+            guard previous.count+1+count<=32*1024*1024 else{throw Failure(code:"cache_transcript_capacity")}
+            try repair.seekToEnd()
+            try repair.write(contentsOf:Data([10]))
+        } else {
+            // Preserve every torn suffix. A second interruption must not
+            // overwrite the only copy of an earlier incomplete record.
+            var backup=directory.appendingPathComponent(track+"-transcript-incomplete-tail.bin")
+            if FileManager.default.fileExists(atPath:backup.path) {
+                backup=directory.appendingPathComponent(track+"-transcript-incomplete-tail-"+UUID().uuidString+".bin")
+            }
+            try tail.write(to:backup,options:.atomic)
+            try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:backup.path)
+            try repair.truncate(atOffset:UInt64(position))
+        }
+    }
     func record(_ event:[String:Any]) {var safe=event;safe.removeValue(forKey:"identity_features");if let runs=safe["speaker_runs"] as? [[String:Any]] {safe["speaker_runs"]=runs.map {row -> [String:Any] in var value=row;value.removeValue(forKey:"identity_features");return value}};safe.removeValue(forKey:"previous_partial")
         guard let data=try? JSONSerialization.data(withJSONObject:safe,options:[.sortedKeys]),data.count<=1024*1024 else{setProcessingError("cache_transcript_capacity");return}
         lock.lock();guard processingError==nil,pendingTranscriptBytes<=8*1024*1024-data.count,pendingTranscriptEvents<4096 else{lock.unlock();setProcessingError("cache_transcript_capacity");return};pendingTranscriptBytes+=data.count;pendingTranscriptEvents+=1
@@ -459,7 +484,10 @@ final class RecordingJournal {
             let file=directory.appendingPathComponent(track+"-transcript.jsonl")
             if !FileManager.default.fileExists(atPath:file.path){guard FileManager.default.createFile(atPath:file.path,contents:nil,attributes:[.posixPermissions:0o600]) else{throw Failure(code:"cache_transcript_write_failed")}}
             let attributes=try FileManager.default.attributesOfItem(atPath:file.path);guard (attributes[.type] as? FileAttributeType) == .typeRegular,((attributes[.size] as? NSNumber)?.intValue ?? Int.max) <= 32*1024*1024-data.count-1 else{throw Failure(code:"cache_transcript_capacity")}
-            if !transcriptChecked {transcriptChecked=true;let previous=try Data(contentsOf:file);if !previous.isEmpty,previous.last != 10 {let position=previous.lastIndex(of:10).map{$0+1} ?? 0;let backup=directory.appendingPathComponent(track+"-transcript-incomplete-tail.bin");try Data(previous[position...]).write(to:backup,options:.atomic);try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:backup.path);let repair=try FileHandle(forWritingTo:file);try repair.truncate(atOffset:UInt64(position));try repair.close()}}
+            if !transcriptChecked {
+                try prepareTranscriptTail(file,appending:data.count+1)
+                transcriptChecked=true
+            }
             let output=try FileHandle(forWritingTo:file);defer{try? output.close()};try output.seekToEnd();try output.write(contentsOf:data+Data([10]))
         }catch{setProcessingError((error as? Failure)?.code ?? "cache_transcript_write_failed")}}
         lock.unlock()
