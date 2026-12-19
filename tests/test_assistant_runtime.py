@@ -859,7 +859,9 @@ if __name__ == "__main__":
 class ProtocolFramingTests(unittest.IsolatedAsyncioTestCase):
     async def test_actual_project_text_larger_than_default_stream_limit(self):
         material = (Path(__file__).parents[1] / "README.md").read_text()
-        payload = json.dumps({"method": "context", "params": {"notes": material * 20}}, ensure_ascii=False).encode() + b"\n"
+        # Keep the protocol stress case above 64 KiB even when the product page gets shorter.
+        repeats = 65536 // max(1, len(material.encode())) + 1
+        payload = json.dumps({"method": "context", "params": {"notes": material * repeats}}, ensure_ascii=False).encode() + b"\n"
         self.assertGreater(len(payload), 65536)
         reader = asyncio.StreamReader(limit=assistant_runtime.MAX_PROTOCOL_LINE_BYTES)
         reader.feed_data(payload); reader.feed_eof()
