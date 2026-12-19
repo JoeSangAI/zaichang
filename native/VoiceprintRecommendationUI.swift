@@ -3,6 +3,13 @@ import AppKit
 // One serial utility queue owns matching and disk I/O. It never shares the
 // capture/control queue, so archive reads or scoring cannot delay pause.
 enum VoiceMemoryEdit {case rename(String,String),merge(String,String)}
+
+func sameVoiceHeading(_ previous:VoiceprintRecommendation?,_ current:VoiceprintRecommendation?)->Bool {
+    guard let previous,let current,previous.personID==current.personID,previous.name==current.name,
+          previous.archiveRevision==current.archiveRevision,previous.groupConsistent==current.groupConsistent else{return false}
+    // Partial recognition can change which lines carry a hint.
+    return current.groupConsistent || (previous.recognizedSupport==nil && current.recognizedSupport==nil)
+}
 // Edits are chosen one by one on one panel, so a later one can name someone an
 // earlier one already merged away; follow them to whoever remains.
 func archiveApplyingVoiceMemoryEdits(_ old:VoiceprintArchive,edits:[VoiceMemoryEdit],domain:String)throws->VoiceprintArchive {
@@ -55,7 +62,45 @@ final class VoiceprintRecommendationService {
     var learningUpdate:((String,String)->Void)?
     private var previousLearningStatus=""
     private let learningPolicy=VoiceprintLearningPolicy()
+    // The archive as last read or written by this queue, keyed by the file's
+    // stamp. Any other write replaces the file, so a changed stamp reads again.
+    private var archiveCache:(stamp:VoiceprintArchiveStamp,archive:VoiceprintArchive)?
+    // What the live meeting last applied. Every segment calls observe; unless a
+    // confirmed voice gained or lost a sample, or the archive, the confirmations
+    // or the learning choice changed, applying again would find nothing to do.
+    private struct AppliedMemory:Equatable {
+        let session:String;let records:[SessionVoiceConfirmation];let samples:[[VoiceprintSample]]
+        let learning:Bool;let stamp:VoiceprintArchiveStamp?
+    }
+    private var lastApplied:(memory:AppliedMemory,status:String)?
     init(store:VoiceprintArchiveStore) {self.store=store}
+    private func storedArchive()throws->VoiceprintArchive? {
+        guard let stamp=store.stamp() else{archiveCache=nil;return try store.load()}
+        if let archiveCache,archiveCache.stamp==stamp {return archiveCache.archive}
+        archiveCache=nil
+        // Stamp taken first: a write racing this read leaves a newer stamp, so the next call reads again.
+        let value=try store.load()
+        if let value {archiveCache=(stamp,value)}
+        return value
+    }
+    private func saveStored(_ archive:VoiceprintArchive,expectedRevision:Int?=nil,expectAbsent:Bool=false,commitGate:((()throws->Void)throws->Void)?=nil)throws {
+        archiveCache=nil
+        if let stamp=try store.save(archive,expectedRevision:expectedRevision,expectAbsent:expectAbsent,commitGate:commitGate) {archiveCache=(stamp,archive)}
+    }
+    private func appliedMemory(session:String,records:[SessionVoiceConfirmation],stamp:VoiceprintArchiveStamp?)->AppliedMemory {
+        AppliedMemory(session:session,records:records,
+                      samples:records.map{matcher.session==$0.session ? matcher.confirmationSamples(segmentIDs:$0.segmentIDs):[]},
+                      learning:learningPolicy.isEnabled,stamp:stamp)
+    }
+    private func applyApprovedIfChanged(session:String,records:[SessionVoiceConfirmation])throws->String {
+        if let lastApplied,lastApplied.memory==appliedMemory(session:session,records:records,stamp:store.stamp()) {return lastApplied.status}
+        lastApplied=nil
+        let status=try applyApproved(session:session,records:records)
+        // The stamp of the archive this pass read or wrote, not a fresh look: a
+        // write landing after it must still count as a change next time.
+        lastApplied=(appliedMemory(session:session,records:records,stamp:archiveCache?.stamp),status)
+        return status
+    }
     // The committed session names remain the authority if a crash interrupts
     // the second (voice archive) write. Deleted recordings retain their voices.
     private func recovered(_ old:VoiceprintArchive?)throws->VoiceprintArchive? {
@@ -257,12 +302,12 @@ final class VoiceprintRecommendationService {
     }
     private func applyApproved(session:String,records:[SessionVoiceConfirmation])throws->String {
         try load()
-        var old=try store.load()
+        var old=try storedArchive()
         // Retractions must reach disk even if a new sample later fails quality
         // or capacity checks. A failed addition never keeps a revoked voice alive.
         if let value=old {
             let reconciled=try archiveReconcilingVoiceConfirmations(value,session:session,activeIDs:Set(records.map(\.id)),domain:store.domain)
-            if reconciled.revision != value.revision {try store.save(reconciled,expectedRevision:value.revision);matcher.archive=reconciled;old=reconciled}
+            if reconciled.revision != value.revision {try saveStored(reconciled,expectedRevision:value.revision);matcher.archive=reconciled;old=reconciled}
         }
         var next=old
         for record in records where matcher.session==record.session {
@@ -284,7 +329,7 @@ final class VoiceprintRecommendationService {
             next=try archiveAddingVoiceConfirmation(next,contribution:contribution,domain:store.domain)
         }
         if let next,next.revision != old?.revision {
-            try store.save(next,expectedRevision:old?.revision,expectAbsent:old==nil,commitGate:{replace in
+            try saveStored(next,expectedRevision:old?.revision,expectAbsent:old==nil,commitGate:{replace in
                 try self.learningPolicy.commitIfEnabled(replace)
             })
         }
@@ -305,38 +350,40 @@ final class VoiceprintRecommendationService {
                 }
                 let status=try self.applyApproved(session:session,records:confirmations);DispatchQueue.main.async{done(.success(status))}
             }
-            catch {self.matcher.archive=nil;self.loaded=false;DispatchQueue.main.async{done(.failure(error))}}
+            catch {self.matcher.archive=nil;self.loaded=false;self.lastApplied=nil;DispatchQueue.main.async{done(.failure(error))}}
         }
     }
-    func observe(_ event:[String:Any],confirmedManualNames:[SessionSpeakerKey:String]=[:],done:@escaping(Set<SessionSpeakerKey>,[SessionSpeakerKey:VoiceprintRecommendation],Set<SessionSpeakerKey>,String?)->Void) {
+    func observe(_ event:[String:Any],confirmedManualNames:[SessionSpeakerKey:String]=[:],shown:[SessionSpeakerKey:SessionAutoName]=[:],done:@escaping(Set<SessionSpeakerKey>,[SessionSpeakerKey:VoiceprintRecommendation],Set<SessionSpeakerKey>,String?)->Void) {
         queue.async {
             do {
                 try self.load();let keys=self.matcher.observeParent(event,domain:self.store.domain)
                 if let session=self.approvedSession,session==self.matcher.session,!self.approved.isEmpty {
-                    let status=try self.applyApproved(session:session,records:self.approved)
+                    let status=try self.applyApprovedIfChanged(session:session,records:self.approved)
                     if status != self.previousLearningStatus {self.previousLearningStatus=status;DispatchQueue.main.async{self.learningUpdate?(session,status)}}
                 }
-                let (result,conflicts)=Self.matches(self.matcher,keys:keys,manualNames:confirmedManualNames)
-                DispatchQueue.main.async{done(keys,result,conflicts,nil)}
-            }catch{self.matcher.archive=nil;self.loaded=false;DispatchQueue.main.async{done([],[:],[],"声音记忆暂未更新；请在发言人处重试，姓名标注不受影响。")}}
+                let found=Self.matches(self.matcher,keys:keys,manualNames:confirmedManualNames,shown:shown)
+                DispatchQueue.main.async{done(keys.subtracting(found.undecided),found.values,found.conflicts,nil)}
+            }catch{self.matcher.archive=nil;self.loaded=false;self.lastApplied=nil;DispatchQueue.main.async{done([],[:],[],"声音记忆暂未更新；请在发言人处重试，姓名标注不受影响。")}}
         }
     }
-    private static func matches(_ matcher:VoiceprintMatcher,keys:Set<SessionSpeakerKey>,manualNames:[SessionSpeakerKey:String])->([SessionSpeakerKey:VoiceprintRecommendation],Set<SessionSpeakerKey>) {
-        var result:[SessionSpeakerKey:VoiceprintRecommendation]=[:];var conflicts=Set<SessionSpeakerKey>()
+    /// The verdict for each voice. A voice in `undecided` keeps what it shows.
+    static func matches(_ matcher:VoiceprintMatcher,keys:Set<SessionSpeakerKey>,manualNames:[SessionSpeakerKey:String],shown:[SessionSpeakerKey:SessionAutoName]=[:])->(values:[SessionSpeakerKey:VoiceprintRecommendation],conflicts:Set<SessionSpeakerKey>,undecided:Set<SessionSpeakerKey>) {
+        var values:[SessionSpeakerKey:VoiceprintRecommendation]=[:];var conflicts=Set<SessionSpeakerKey>(),undecided=Set<SessionSpeakerKey>()
         for key in keys {
-            let conflict=matcher.conflictingEvidence(key)
-            if conflict {conflicts.insert(key)}
-            result[key]=matcher.suggestion(key) ?? (conflict ? nil:matcher.sessionLink(key,manualNames:manualNames))
+            let verdict=matcher.verdict(key,manualNames:manualNames,shown:shown[key])
+            if verdict.conflict {conflicts.insert(key)}
+            if verdict.undecided {undecided.insert(key)}
+            values[key]=verdict.candidate
         }
-        return (result,conflicts)
+        return (values,conflicts,undecided)
     }
     // A name a human just changed can settle other groups of the live meeting.
-    func rematch(session:String,manualNames:[SessionSpeakerKey:String],done:@escaping(Set<SessionSpeakerKey>,[SessionSpeakerKey:VoiceprintRecommendation],Set<SessionSpeakerKey>)->Void) {
+    func rematch(session:String,manualNames:[SessionSpeakerKey:String],shown:[SessionSpeakerKey:SessionAutoName]=[:],done:@escaping(Set<SessionSpeakerKey>,[SessionSpeakerKey:VoiceprintRecommendation],Set<SessionSpeakerKey>)->Void) {
         queue.async {
             guard self.matcher.session==session else{return}
             let keys=Set(self.matcher.evidencedKeys)
-            let (result,conflicts)=Self.matches(self.matcher,keys:keys,manualNames:manualNames)
-            DispatchQueue.main.async{done(keys,result,conflicts)}
+            let found=Self.matches(self.matcher,keys:keys,manualNames:manualNames,shown:shown)
+            DispatchQueue.main.async{done(keys.subtracting(found.undecided),found.values,found.conflicts)}
         }
     }
     func cancelPendingMemory(session:String?=nil) {queue.async{if session==nil || self.approvedSession==session {self.approved=[];self.approvedSession=nil}}}
@@ -373,26 +420,30 @@ final class VoiceprintRecommendationService {
             }
         }
     }
-    func recognizeSaved(_ result:SavedVoiceRecognitionResult,manualNames:[SessionSpeakerKey:String]=[:],done:@escaping([SessionSpeakerKey:VoiceprintRecommendation],Set<SessionSpeakerKey>)->Void) {
+    /// `decided` holds the voices this audio says something about; the rest keep their names.
+    func recognizeSaved(_ result:SavedVoiceRecognitionResult,manualNames:[SessionSpeakerKey:String]=[:],shown:[SessionSpeakerKey:SessionAutoName]=[:],done:@escaping(_ values:[SessionSpeakerKey:VoiceprintRecommendation],_ conflicts:Set<SessionSpeakerKey>,_ decided:Set<SessionSpeakerKey>)->Void) {
         queue.async {
             do {
                 let archive=try self.store.load()
-                guard archive == nil || archive?.inputKind==result.inputKind else{DispatchQueue.main.async{done([:],[])};return}
+                guard archive == nil || archive?.inputKind==result.inputKind else{DispatchQueue.main.async{done([:],[],[])};return}
                 var matcher=VoiceprintMatcher(archive:archive);matcher.reset(session:result.session);matcher.importSavedEvidence(result.evidence)
-                let (values,conflicts)=Self.matches(matcher,keys:Set(result.evidence.map(\.key)),manualNames:manualNames)
-                DispatchQueue.main.async{done(values,conflicts)}
-            }catch{DispatchQueue.main.async{done([:],[])}}
+                let keys=Set(result.evidence.map(\.key)),found=Self.matches(matcher,keys:keys,manualNames:manualNames,shown:shown)
+                DispatchQueue.main.async{done(found.values,found.conflicts,keys.subtracting(found.undecided))}
+            }catch{DispatchQueue.main.async{done([:],[],[])}}
         }
     }
 }
 
 extension Delegate {
     var voiceprintManagementOwner:Delegate {workspaceOwner ?? self}
-    func reloadLibraryAfterVoiceprintNameWrite() {
+    func reloadLibraryAfterVoiceprintNameWrite(onlyThisMeeting:Bool=false) {
+        let target=onlyThisMeeting ? currentCacheID:nil
         cacheWriteQueue.async { [weak self] in
             DispatchQueue.main.async { [weak self] in
                 guard let self else{return}
-                (self.workspaceOwner ?? self).reloadLibrary()
+                let owner=self.workspaceOwner ?? self
+                if let target {owner.refreshLibraryParticipantSummary(target)}
+                else {owner.reloadLibrary()}
             }
         }
     }
@@ -478,7 +529,7 @@ extension Delegate {
     func resetVoiceprintRecommendations(session:String?) {
         confirmationController?.cancelQuickInteraction()
         savedVoiceRecognitionJob.cancel()
-        if !isHistoryReader {historyReader?.savedVoiceRecognitionJob.cancel()}
+        if !isHistoryReader {deferredVoice.cancel();historyReader?.savedVoiceRecognitionJob.cancel()}
         voiceprintGeneration &+= 1;voiceprintCandidates=[:];voiceprintService?.reset(session)
     }
     func observeVoiceprint(_ event:[String:Any]) {
@@ -492,7 +543,7 @@ extension Delegate {
             let context=VoiceprintAcousticContext(channel:"microphone",deviceFingerprint:historicalVoiceHash(Data(uid.utf8)))
             if let data=try? JSONEncoder().encode(context),let object=try? JSONSerialization.jsonObject(with:data) {contextualEvent["voice_acoustic_context"]=object}
         }
-        service.observe(contextualEvent,confirmedManualNames:manualNames) { [weak self] keys,result,conflicts,error in
+        service.observe(contextualEvent,confirmedManualNames:manualNames,shown:naming.shownAutoNames(session:session)) { [weak self] keys,result,conflicts,error in
             guard let self,self.activeSession==session,self.voiceprintGeneration==generation else{return}
             if let error {self.voiceprintStatus=error;return}
             self.applyLiveVoiceMatches(keys:keys,result:result,conflicts:conflicts)
@@ -502,11 +553,13 @@ extension Delegate {
         var changed=Set<SessionSpeakerKey>();var namesChanged=false
         for key in keys {
             let old=voiceprintCandidates[key],next=result[key]
-            if old != next {changed.insert(key)}
+            // The matcher keeps the most recent supporting spans. Rotating
+            // those IDs does not relabel an already consistent speaker.
+            if old != next && !sameVoiceHeading(old,next) {changed.insert(key)}
             voiceprintCandidates[key]=next
             if naming.reconcileAutoVoiceprint(key:key,candidate:next,conflictingEvidence:conflicts.contains(key)) {namesChanged=true;changed.insert(key)}
         }
-        if namesChanged {persistSessionNames();markAllTranscriptParentsDirty();reloadLibraryAfterVoiceprintNameWrite()}
+        if namesChanged {persistSessionNames();markAllTranscriptParentsDirty();reloadLibraryAfterVoiceprintNameWrite(onlyThisMeeting:true)}
         for key in changed {refreshVoiceprintHeading(key)}
         if !changed.isEmpty {refreshOpenSpeakerReview()}
     }
@@ -521,7 +574,7 @@ extension Delegate {
     func rematchLiveVoices() {
         guard !replayingHistory,let service=voiceprintService,let session=activeSession else{return}
         let generation=voiceprintGeneration
-        service.rematch(session:session,manualNames:manualSpeakerNames) { [weak self] keys,result,conflicts in
+        service.rematch(session:session,manualNames:manualSpeakerNames,shown:naming.shownAutoNames(session:session)) { [weak self] keys,result,conflicts in
             guard let self,self.activeSession==session,self.voiceprintGeneration==generation else{return}
             self.applyLiveVoiceMatches(keys:keys,result:result,conflicts:conflicts)
         }
@@ -530,7 +583,23 @@ extension Delegate {
     // Restores, semantic inference and automatic voiceprint labels never call it.
     func rememberManualVoiceprint(key:SessionSpeakerKey,name:String) {
         guard VoiceprintLearningPolicy().isEnabled,key.session==activeSession,naming.name(speaker:key)==name else{return}
-        naming.attachConfirmation(segmentIDs:naming.segmentIDs(for:key),name:name)
+        naming.attachConfirmation(segmentIDs:naming.segmentIDs(for:key).filter{naming.name(segment:$0)==name},name:name)
+    }
+    /// The one way any window saves who a voice is: the name, then what may be
+    /// learned from it. A voice only partly recognised teaches just the spans
+    /// that matched; confirming its name is not hearing the rest.
+    func confirmVoice(_ key:SessionSpeakerKey,name:String)->[SessionSpeakerKey]? {
+        let candidates=Dictionary(uniqueKeysWithValues:naming.choices(session:key.session).compactMap{each in voiceprintRecommendation(for:each).map{(each,$0)}})
+        guard let keys=naming.nameVoice(key,name:name) else{return nil}
+        cancelPendingVoiceprintMemory()
+        guard VoiceprintLearningPolicy().isEnabled else{return keys}
+        for each in keys {
+            if let partial=candidates[each],!partial.groupConsistent {
+                let own=Set(naming.segmentIDs(for:each))
+                naming.attachConfirmation(segmentIDs:partial.support.map(\.id).filter{own.contains($0) && naming.name(segment:$0)==name},name:name)
+            } else {rememberManualVoiceprint(key:each,name:name)}
+        }
+        return keys
     }
     func synchronizeCommittedVoiceMemory(session:String,confirmations:[SessionVoiceConfirmation],revision:Int) {
         guard !previewRenderOnly || isHistoryReader || voiceprintService != nil else{return}
@@ -552,10 +621,6 @@ extension Delegate {
         }
     }
     func cancelPendingVoiceprintMemory() {voiceprintManagementOwner.voiceprintService?.cancelPendingMemory(session:activeSession)}
-    func observeSemanticName(_ event:[String:Any]) {
-        guard !replayingHistory,event["session"] as? String==activeSession else{return}
-        if naming.observeSemanticName(event) {persistSessionNames();markAllTranscriptParentsDirty();reloadLibraryAfterVoiceprintNameWrite();refreshOpenSpeakerReview()}
-    }
     func voiceprintRecommendation(for key:SessionSpeakerKey)->VoiceprintRecommendation? {
         guard naming.name(speaker:key)==nil,!naming.autoNameIsSuppressed(key) else{return nil}
         if let candidate=voiceprintCandidates[key] {return candidate}
@@ -585,15 +650,13 @@ extension Delegate {
         if let candidate=voiceprintRecommendation(for:key),let id=candidate.support.first(where:{namingItem($0.id) != nil})?.id {
             confirmationController?.popover.close()
             let editor=SpeakerConfirmationController(owner:self);confirmationController=editor
-            editor.present(segment:id,showPopover:false);editor.commit()
+            editor.present(segment:id,showPopover:false);editor.field.stringValue=candidate.name;editor.commit()
             return naming.name(speaker:key)==candidate.name
         }
         let automatic=naming.displayName(speaker:key).flatMap{$0.origin != .manual ? $0.value:nil}
         guard let name=voiceprintRecommendation(for:key)?.name ?? automatic else{return false}
-        guard !naming.values.contains(where:{naming.key(segment:$0.key)==naming.canonical(key) && $0.value != name}) else{voiceprintStatus="这组已有不同的人工标注，请先核对。";return false}
-        guard naming.renameSpeaker(key:key,name:name) else{return false}
-        cancelPendingVoiceprintMemory();rememberManualVoiceprint(key:key,name:name)
-        voiceprintService?.dismiss(key);voiceprintCandidates.removeValue(forKey:key)
+        guard confirmVoice(key,name:name) != nil else{return false}
+        voiceprintCandidates.removeValue(forKey:key)
         persistSessionNames();markAllTranscriptParentsDirty();refreshOpenSpeakerReview()
         reloadLibraryAfterVoiceprintNameWrite()
         return true

@@ -215,9 +215,12 @@ class CodexPoolTests(unittest.IsolatedAsyncioTestCase):
         spare = PoolMember.made[0]
         other = (await self.pool.start_thread("/tmp", model="b"))["thread"]["id"]
         self.assertIsNot(self.pool.members[other], spare)
-        same = (await self.pool.start_thread("/tmp", model="a"))["thread"]["id"]
-        self.assertIs(self.pool.members[same], spare)
+        same = await self.pool.start_thread("/tmp", model="a")
+        self.assertIs(self.pool.members[same["thread"]["id"]], spare)
         self.assertIsNone(self.pool.spare)
+        # The timing log can tell a warm answer from a cold one.
+        self.assertTrue(same["pool"]["warm"])
+        self.assertFalse((await self.pool.start_thread("/tmp", model="a"))["pool"]["warm"])
 
     async def test_spare_gives_way_at_capacity(self):
         await self.pool.warm("/tmp", model="a")

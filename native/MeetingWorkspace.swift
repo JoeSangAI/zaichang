@@ -71,7 +71,7 @@ final class MeetingTranscriptTextView:NSTextView {
 // The recording delegate owns capture. A separate document delegate renders a
 // historical meeting, so browsing never replaces the live timeline or cursors.
 extension Delegate {
-    var recordingBusy:Bool {child != nil || [.connecting,.recording,.paused,.stopping].contains(phase.phase) || preparingModels || processingAudio || resumeBusy || credentialReadJob.waiting || newMeetingRequested}
+    var recordingBusy:Bool {child != nil || callLaunch?.incoming != nil || [.connecting,.recording,.paused,.stopping].contains(phase.phase) || preparingModels || processingAudio || resumeBusy || credentialReadJob.waiting || newMeetingRequested}
     /// A stopped meeting can still be transcribing saved audio, and a paused
     /// capture can still be draining its already-recorded tail.
     var hasPendingTranscriptionWork:Bool {
@@ -272,6 +272,10 @@ extension Delegate {
         // First click acts immediately. A second click in the same mouse
         // double-click must not cancel startup or reverse a pause.
         if (NSApp.currentEvent?.clickCount ?? 0)>1 {return}
+        if (workspaceOwner ?? self).callLaunch?.incoming != nil {
+            (workspaceOwner ?? self).cancelOrFinishPendingCall()
+            return
+        }
         if isHistoryReader {workspaceOwner?.resumeViewedMeeting();return}
         if phase.phase == .connecting {end();return}
         if phase.phase == .recording {sendRecordingControl("pause");return}
@@ -282,6 +286,7 @@ extension Delegate {
     }
     @objc func beginNewMeeting() {
         guard (NSApp.currentEvent?.clickCount ?? 0)<=1,phase.phase != .connecting else{return}
+        if callLaunch?.incoming != nil {retryCallDocumentSwitch();return}
         requestNewMeeting()
     }
     func requestNewMeeting() {
@@ -320,7 +325,9 @@ extension Delegate {
         newMeetingSaveInFlight=true
         func failed() {
             newMeetingRequested=false;newMeetingSaveInFlight=false;pendingAppendCaptureID=nil
-            diagnostic.stringValue="上一场保存未完成；原音和原文保留，请重试新建";updateUI()
+            diagnostic.stringValue="上一场保存未完成；原音和原文保留，请重试新建"
+            blockCallDocumentSwitch()
+            updateUI()
         }
         // Name persistence must succeed before clearing its in-memory mapping.
         // Both receipts are serialized behind existing annotation writes.
@@ -407,10 +414,11 @@ extension Delegate {
             self.librarySummaryGeneration &+= 1;self.librarySummaryPending=nil;self.librarySummaryLoaded=[]
             let ids=Set(items.map{$0.id});self.libraryParticipants=self.libraryParticipants.filter{ids.contains($0.key)}
             self.recoveries=items;self.reconcileRecoveredMeetingContexts(items);self.filterLibrary()
-            if selectRecent,!self.recordingBusy,self.currentCacheID==nil,let first=items.first {self.openLibraryMeeting(first)}
+            if selectRecent,self.callLaunch?.awaitingStart != true,!self.newMeetingRequested,!self.recordingBusy,self.currentCacheID==nil,let first=items.first {self.openLibraryMeeting(first)}
             self.requestSelectedLibraryParticipantSummary()
             self.reconcileOwedTitles(items)
             self.unfinishedRebuildTried=[];self.rebuildUnfinishedMeetings()
+            self.restoreDeferredVoice(items)
             self.resumeInterruptedTidyUps()
         case .failure(let error):self.libraryStatus.stringValue=cacheFailureMessage(error);self.libraryRetryButton.isHidden=false
         }}
@@ -450,6 +458,20 @@ extension Delegate {
         }
     }
     @objc func retryLibraryLoad(){libraryRetryButton.isHidden=true;reloadLibrary()}
+    /// A voice match changes a participant line, not the meeting list.
+    /// An older in-flight read must not mark the changed row as loaded.
+    func refreshLibraryParticipantSummary(_ id:String) {
+        guard !quitting,!isHistoryReader else{return}
+        guard let item=recoveries.first(where:{$0.id==id}) else{
+            if !recordingBusy {reloadLibrary()}
+            return
+        }
+        librarySummaryLoaded.remove(id)
+        if librarySummaryPending?.id==id {return}
+        librarySummaryGeneration &+= 1
+        librarySummaryPending=item
+        loadNextLibraryParticipantSummary()
+    }
     func requestSelectedLibraryParticipantSummary() {
         guard !isHistoryReader else{return}
         if libraryVisible.indices.contains(libraryTable.selectedRow) {
@@ -544,9 +566,11 @@ extension Delegate {
     }
     func tableViewSelectionDidChange(_ notification:Notification){guard !librarySelectionChanging,libraryVisible.indices.contains(libraryTable.selectedRow) else{updateLibraryManagement();return};updateLibraryManagement();requestSelectedLibraryParticipantSummary();openLibraryMeeting(libraryVisible[libraryTable.selectedRow])}
     func openLibraryMeeting(_ item:CachedMeeting){
+        guard callLaunch?.incoming==nil else{return}
         guard displayedDocument.notesController?.flushForClosing() != false else { return }
         guard !meetingDeletionBusy else{return}
         if item.id==currentCacheID {returnToCurrent();return}
+        if deferredVoice.running?.cacheID==item.id {deferredVoice.cancel()}
         libraryOpenJob.cancel();pendingLibraryOpen=item
         libraryOpenJob.onStateChange={ [weak self] in guard let self=self,!self.libraryOpenJob.busy,self.pendingLibraryOpen != nil else{return};DispatchQueue.main.async{[weak self] in self?.openPendingLibraryMeeting()}}
         openPendingLibraryMeeting()
@@ -562,7 +586,7 @@ extension Delegate {
             reader.meetingTitle=item.displayTitle;reader.updateUI();let ownWindow=reader.window;reader.window=self.window
             self.historyReader?.agentController?.suspend();self.historyReader?.confirmationController?.cancelQuickInteraction();self.historyReader?.savedVoiceRecognitionJob.cancel();self.historyReader?.voiceCheckJob.cancel();self.historyReader?.detachSavedCoarseRefinement();self.historyReader?.currentDocument.removeFromSuperview();self.retireHistoryReader(replacement:reader);self.historyReader=reader;self.historyReaderShell=ownWindow;self.currentDocument.isHidden=true
             reader.currentDocument.removeFromSuperview();self.documentHost.addSubview(reader.currentDocument);self.pin(reader.currentDocument,to:self.documentHost);self.documentHost.layoutSubtreeIfNeeded();reader.resizeTranscript();reader.renderText();reader.agentController?.layout();self.updateWorkspacePresentation();self.renderLibraryList();self.installMenus()
-            DispatchQueue.main.async{[weak self] in self?.revealLibraryQuery()}
+            DispatchQueue.main.async{[weak self] in self?.revealLibraryQuery();self?.drainDeferredVoice()}
         }catch{self.libraryStatus.stringValue="无法打开会议，请重试"}}
         }
     }
@@ -588,7 +612,12 @@ extension Delegate {
             guard let self else{return}
             let shown=Set([self.currentCacheID,self.historyReader?.currentCacheID].compactMap{$0})
             guard !self.recordingBusy,self.retiringReaders.isEmpty,
-                  let item=self.recoveries.first(where:{ids.contains($0.id) && !shown.contains($0.id) && !self.unfinishedRebuildTried.contains($0.id)}) else{self.unfinishedRebuildBusy=false;return}
+                  let item=self.recoveries.first(where:{(ids.contains($0.id) || self.deferredVoice.contextRefreshIDs.contains($0.id)) &&
+                                                        !shown.contains($0.id) && !self.unfinishedRebuildTried.contains($0.id)}) else{
+                self.unfinishedRebuildBusy=false
+                self.drainDeferredVoice()
+                return
+            }
             self.unfinishedRebuildTried.insert(item.id)
             NSLog("zaichang-rebuild: unfinished meeting %@ rebuilding",item.id)
             self.unfinishedRebuildJob.run(work:{try RecoveryPayload(item)}){[weak self] result in
@@ -598,8 +627,12 @@ extension Delegate {
                       self.historyReader?.currentCacheID != item.id,self.currentCacheID != item.id else{self.rebuildUnfinishedMeetings();return}
                 do {
                     let reader=Delegate();reader.previewRenderOnly=true;reader.isHistoryReader=true;reader.workspaceOwner=self
+                    // This hidden reader publishes the persisted projection only. Running
+                    // another matcher here would repeat work and could enroll a label.
+                    reader.contextProjectionOnly=true
                     reader.applicationDidFinishLaunching(Notification(name:NSApplication.didFinishLaunchingNotification));reader.recoveryRootOverride=self.recoveryBase()
                     try reader.applyRecovery(item,payload:payload);reader.meetingTitle=item.displayTitle
+                    self.deferredVoice.contextRefreshIDs.remove(item.id)
                     if let session=reader.activeSession {self.unfinishedRebuildFolders[session]=item.directory}
                     // A meeting with nothing left to rebuild publishes its committed state, which clears the mark.
                     if !reader.fullTranscriptRefreshPending && !reader.fullRefreshBuildInFlight {reader.markAllTranscriptParentsDirty()}
@@ -649,12 +682,13 @@ extension Delegate {
             if let session=reader.activeSession {contextPublisher?.finishProjection(session:session)}
             return true
         }
-        guard !retiringReaders.isEmpty else{rebuildUnfinishedMeetings();return}
+        guard !retiringReaders.isEmpty else{rebuildUnfinishedMeetings();drainDeferredVoice();return}
         for entry in retiringReaders where !entry.reader.fullRefreshBuildInFlight {entry.reader.scheduleTranscriptRender()}
         DispatchQueue.main.asyncAfter(deadline:.now()+0.2){[weak self] in self?.settleRetiringReaders()}
     }
-    @objc func returnToCurrent(){guard historyReader?.notesController?.flushForClosing() != false else {return};pendingLibraryOpen=nil;libraryOpenJob.cancel();historyReader?.agentController?.suspend();historyReader?.confirmationController?.cancelQuickInteraction();historyReader?.savedVoiceRecognitionJob.cancel();historyReader?.voiceCheckJob.cancel();historyReader?.detachSavedCoarseRefinement();historyReader?.currentDocument.removeFromSuperview();retireHistoryReader(replacement:nil);historyReader=nil;historyReaderShell=nil;currentDocument?.isHidden=false;resizeTranscript();updateWorkspacePresentation();if libraryTable != nil {renderLibraryList()}}
+    @objc func returnToCurrent(){guard historyReader?.notesController?.flushForClosing() != false else {return};pendingLibraryOpen=nil;libraryOpenJob.cancel();historyReader?.agentController?.suspend();historyReader?.confirmationController?.cancelQuickInteraction();historyReader?.savedVoiceRecognitionJob.cancel();historyReader?.voiceCheckJob.cancel();historyReader?.detachSavedCoarseRefinement();historyReader?.currentDocument.removeFromSuperview();retireHistoryReader(replacement:nil);historyReader=nil;historyReaderShell=nil;currentDocument?.isHidden=false;resizeTranscript();updateWorkspacePresentation();if libraryTable != nil {renderLibraryList()};drainDeferredVoice()}
     @objc func resumeViewedMeeting(){
+        guard callLaunch?.incoming==nil else{return}
         guard !meetingDeletionBusy,!newMeetingRequested,let id=displayedDocument.currentCacheID else{
             NSLog("zaichang-append: click ignored deletion=%d newRequested=%d hasCache=%d",meetingDeletionBusy ? 1:0,newMeetingRequested ? 1:0,displayedDocument.currentCacheID==nil ? 0:1)
             if newMeetingRequested {diagnostic.stringValue="正在保存上一场，完成后会自动继续"}
@@ -669,7 +703,7 @@ extension Delegate {
     }
     func openMeetingForCaptureAppend(_ id:String) {
         let base=recoveryBase();diagnostic.stringValue="正在打开原会议"
-        cacheReadJob.run(work:{try cachedMeetings(in:base).first(where:{$0.id==id}).map{($0,try RecoveryPayload($0))}}){[weak self] result in
+        cacheReadJob.run(work:{try cachedMeeting(in:base,id:id).map{($0,try RecoveryPayload($0))}}){[weak self] result in
             guard let self else{return}
             switch result {
             case .success(let pair):

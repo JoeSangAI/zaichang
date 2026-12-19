@@ -1,8 +1,12 @@
 # 在 macOS 上安装
 
-需要一台 Apple Silicon Mac、macOS 15 或更新版本和 Python 3（任意版本，已在 3.9 到 3.14 上验证）。Codex 助理还需要安装并登录 Codex CLI。
+需要一台 Apple Silicon Mac、macOS 15 或更新版本和 Python 3（任意版本，已在 3.9 到 3.14 上验证）。只录音不需要账号。需要转写、纪要或基础提问时，在示例下方点「开启转写…」再选「去百炼创建密钥」，在北京地域创建 API 密钥，粘贴后点「验证并保存」。也可以稍后在「设置」里添加。验证只检查能否读取模型列表，不代表转写权限、额度或余额充足。
+
+如需查资料、用工具和旁听，可在设置点「连接 Codex」。已安装且登录时会自动识别；未安装时可从官网下载包含 Codex 的 ChatGPT Mac 版。若仍提示登录，请点击「登录 Codex」，在浏览器中确认。
 
 ## 安装正式版
+
+如果只想检查环境，请在仓库目录运行 `bash install.sh --check`，不会下载或安装。首次打开直接进入示例，就能从原文核对决定和待办。示例已预写，不需要账号。
 
 1. 准备任意版本的 Python 3，用哪种方式装的都行（python.org、Homebrew、uv、pyenv、conda，或 Xcode 命令行工具自带的）。还没有的话，从 [Python for macOS](https://www.python.org/downloads/macos/) 下载安装器，或运行 `brew install python`。
 2. 克隆本仓库，在仓库目录运行：

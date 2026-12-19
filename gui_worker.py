@@ -1,5 +1,6 @@
 """Private app pipe entry. No stored key, no interactive terminal, no retry."""
 import json
+from contextvars import ContextVar
 import math
 import sys
 import subprocess
@@ -177,14 +178,35 @@ def validate_request(request, prior_audio, prior_wall):
     return config
 
 
+_capture_lease = ContextVar('capture_lease', default=None)
+
+
+def release_finished_capture(event, session):
+    """Transfer only the microphone lock. The original worker still owns its journal and ASR tail."""
+    lease = _capture_lease.get()
+    if (lease is not None and not lease.closed and session and event.get('session') == session
+            and event.get('type') == 'capture_stopped' and event.get('capture') is False
+            and event.get('capture_gate') == 'closed'
+            and event.get('upload_gate') in ('closed', 'draining_saved_audio')):
+        # A pause is resumable and must retain exclusivity. The native recorder emits this
+        # terminal event only after all taps have been stopped and cannot reopen them.
+        lease.close()
+        return dict(event, capture_released=True)
+    return event
+
+
 def main():
     global CANDIDATE
     if sys.argv[1:]:
         if sys.argv[1:] not in (['--candidate-repair'],['--candidate-nightly']):raise ValueError('candidate_revision_invalid')
         CANDIDATE=Path(__file__).resolve().parent/('native/nightly-build/会议采集候选.app/Contents/MacOS/MeetingCapture' if sys.argv[1:]==['--candidate-nightly'] else 'native/candidate-repair-build/会议采集候选.app/Contents/MacOS/MeetingCapture')
     lock_path=Path(tempfile.gettempdir())/("joesang-meeting-worker-"+str(os.getuid())+".lock")
-    with single_instance(lock_path):
-        return _run_worker()
+    with single_instance(lock_path) as lease:
+        token = _capture_lease.set(lease)
+        try:
+            return _run_worker()
+        finally:
+            _capture_lease.reset(token)
 
 
 def _run_worker():
@@ -799,6 +821,7 @@ def run_independent_session(config,binary,cloud=False):
                              code=safe_control_reason(event.get('code')) or 'recording_worker_failed')
             event=control_event_for_ui(event,recovery=recovering,
                                        source_capture_failure_reason=source_capture_failure_reason)
+            event=release_finished_capture(event,config['session'])
             if event.get('type')=='started':
                 remember_started_cache(event)
             elif event.get('type')=='recording_resumed' and cache is not None:

@@ -60,7 +60,7 @@ final class MeetingAgentPanel: NSView {
     private let resizeHandle = MeetingAgentResizeHandle()
     private let composer = MeetingComposerTextView()
     private let composerScroll = NSScrollView()
-    private let composerPlaceholder = NSTextField(labelWithString: "问小满，或直接在会上交办")
+    private let composerPlaceholder = ComposerPlaceholderLabel(labelWithString: "问小满，或直接在会上交办")
     private let sendButton = AgentSendButton(title: "发送", target: nil, action: nil)
     private let overviewTextView = NSTextView()
     private let greeting = NSTextField(wrappingLabelWithString: "嗨，今天开什么会？\n可以先告诉我项目和目标，或让我查找相关资料。")
@@ -168,6 +168,30 @@ final class MeetingAgentPanel: NSView {
         let hidden = composerPlaceholder.isHidden
         composer.unmarkText(); composer.string = ""; composerPlaceholder.isHidden = false
         return hidden
+    }
+    /// Test seam: a click on the hint text or on the empty lower part of the input box must land in the
+    /// composer, and the first click into an inactive window must count. Returns a failure code or nil.
+    func composerClickFailureForChecks() -> String? {
+        guard let window, let host = window.contentView, let box = composerScroll.superview else { return "composer_not_in_window" }
+        showTab(.assistant); host.layoutSubtreeIfNeeded()
+        func hit(_ view: NSView, _ local: NSPoint) -> NSView? {
+            host.hitTest(host.convert(view.convert(local, to: nil), from: nil))
+        }
+        let onHint = hit(composerPlaceholder, NSPoint(x: composerPlaceholder.bounds.midX, y: composerPlaceholder.bounds.midY))
+        guard onHint === composer || onHint?.isDescendant(of: composerScroll) == true
+        else { return "composer_hint_swallows_click:" + (onHint.map { String(describing: type(of: $0)) } ?? "nil") }
+        let lowerLocal = NSPoint(x: box.bounds.midX, y: box.isFlipped ? box.bounds.maxY - 20 : 20)
+        guard let lower = hit(box, lowerLocal), lower === box || lower === composer || lower.isDescendant(of: composerScroll)
+        else { return "composer_lower_area_dead:" + (hit(box, lowerLocal).map { String(describing: type(of: $0)) } ?? "nil") }
+        window.makeFirstResponder(nil)
+        let location = box.convert(lowerLocal, to: nil)
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [], timestamp: 0,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        else { return "composer_event" }
+        lower.mouseDown(with: down)
+        guard window.firstResponder === composer else { return "composer_lower_area_not_focused" }
+        guard composer.acceptsFirstMouse(for: down), lower.acceptsFirstMouse(for: down) else { return "composer_first_click_ignored" }
+        return nil
     }
     /// Test seam: switches tabs through the same state update as the segmented control.
     func chooseTab(_ title: String) {
@@ -332,7 +356,8 @@ final class MeetingAgentPanel: NSView {
         composerPlaceholder.font = .systemFont(ofSize: 14); composerPlaceholder.textColor = MeetingVisualStyle.muted
         composerPlaceholder.translatesAutoresizingMaskIntoConstraints = false
 
-        let composerBox = NSView(); composerBox.translatesAutoresizingMaskIntoConstraints = false
+        // The whole box is the input: a click anywhere outside the buttons puts the caret in the composer.
+        let composerBox = ComposerBoxView(); composerBox.focusTarget = composer; composerBox.translatesAutoresizingMaskIntoConstraints = false
         composerBox.wantsLayer = true; composerBox.layer?.cornerRadius = 14
         composerBox.layer?.borderWidth = 0.5; composerBox.layer?.borderColor = MeetingVisualStyle.border.cgColor
         assistantPage.addSubview(composerBox); composerBox.addSubview(composerScroll); composerBox.addSubview(composerPlaceholder)
@@ -367,7 +392,7 @@ final class MeetingAgentPanel: NSView {
             composerScroll.leadingAnchor.constraint(equalTo: composerBox.leadingAnchor, constant: 5),
             composerScroll.trailingAnchor.constraint(equalTo: composerBox.trailingAnchor, constant: -5),
             composerScroll.topAnchor.constraint(equalTo: composerBox.topAnchor, constant: 5),
-            composerScroll.heightAnchor.constraint(equalToConstant: 48),
+            composerScroll.bottomAnchor.constraint(equalTo: sendButton.topAnchor, constant: -2),
             composerPlaceholder.leadingAnchor.constraint(equalTo: composerBox.leadingAnchor, constant: 16),
             composerPlaceholder.topAnchor.constraint(equalTo: composerBox.topAnchor, constant: 14),
             sendButton.trailingAnchor.constraint(equalTo: composerBox.trailingAnchor, constant: -12),
@@ -718,6 +743,14 @@ final class MeetingAgentPanel: NSView {
     @objc private func changeTab(_ sender: MeetingAgentTabs) {
         guard let tab = Tab(rawValue: sender.selectedSegment) else { return }
         showTab(tab)
+        // Choosing 助理 by hand means "I want to type": put the caret there.
+        if tab == .assistant { composerBoxFocus() }
+    }
+
+    private func composerBoxFocus() {
+        guard let window else { return }
+        window.makeFirstResponder(composer)
+        composer.setSelectedRange(NSRange(location: (composer.string as NSString).length, length: 0))
     }
 
     private func showTab(_ tab: Tab) {
@@ -963,6 +996,25 @@ private final class MeetingComposerTextView: NSTextView {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange); onMarkedTextChange?()
     }
     override func unmarkText() { super.unmarkText(); onMarkedTextChange?() }
+    // The meeting is usually in another app: the first click must already place the caret,
+    // not only bring 在场 forward.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// The rounded input box. Its empty parts (below the text, around the buttons) focus the composer.
+private final class ComposerBoxView: NSView {
+    weak var focusTarget: NSTextView?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        guard let focusTarget, let window else { return super.mouseDown(with: event) }
+        window.makeFirstResponder(focusTarget)
+        focusTarget.setSelectedRange(NSRange(location: (focusTarget.string as NSString).length, length: 0))
+    }
+}
+
+/// The hint text sits over the composer; clicks on it must reach the composer underneath.
+private final class ComposerPlaceholderLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 private final class AgentSendButton: NSButton {

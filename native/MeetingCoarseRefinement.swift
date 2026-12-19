@@ -700,6 +700,11 @@ enum MeetingCoarseRefinement {
             artifact["warning"]="semantic_assignment_incomplete"
         }
         if response["incomplete_audio"] as? Bool==true {artifact["incomplete_audio"]=true}
+        // Windows the provider refused keep their original sentences; the
+        // per-window reasons stay in the helper's progress file.
+        if let skipped=response["skipped_windows"] as? [[String:Any]],!skipped.isEmpty {
+            artifact["audio_windows_skipped"]=skipped.count
+        }
         result=Projection(events:eventsWithStatus(result.events,artifact),artifact:artifact)
         return result
     }
@@ -709,6 +714,7 @@ enum MeetingCoarseRefinement {
         var result=events
         let semanticWarning=artifact["warning"] as? String=="semantic_assignment_incomplete"
         let audioWarning=artifact["incomplete_audio"] as? Bool==true
+        let skippedWindows=artifact["audio_windows_skipped"] as? Int ?? 0
         if artifact["stale_source_units_skipped"] as? Bool==true {
             result[0]["coarse_refinement_warning"]=semanticWarning
                 ? "部分原文已更新，相关结果已跳过；发言人整理也未完整完成"
@@ -717,6 +723,10 @@ enum MeetingCoarseRefinement {
             result[0]["coarse_refinement_warning"]=semanticWarning
                 ? "已有转写内容已整理，仍有录音待补转写且部分发言人未整理；完成转写后可重试"
                 : "已有转写内容已整理，仍有录音待补转写；完成转写后可重试整理"
+        } else if skippedWindows>0 {
+            result[0]["coarse_refinement_warning"]=semanticWarning
+                ? "有 \(skippedWindows) 段录音被云端拒绝，已保留原文；其余已整理，部分发言人未整理完，可重试"
+                : "有 \(skippedWindows) 段录音被云端拒绝，已保留原文；其余已整理，可重试"
         } else if semanticWarning {
             result[0]["coarse_refinement_warning"]="文字已整理，部分发言人未整理完，可重试"
         }

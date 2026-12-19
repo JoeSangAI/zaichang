@@ -20,6 +20,7 @@ func sessionCacheRecoveryChecks(base:URL)throws->[String:Any] {
         catch let failure as Failure {guard failure.code==code else{throw failure}}
     }
     var checks=try journalReplayBoundaryChecks(base:base.appendingPathComponent("replay-boundaries"))
+    checks += try meetingAudioChunkChecks(base:base.appendingPathComponent("flac-chunks"))
 
     let valid=folder();try FileManager.default.createDirectory(at:valid,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
     let micData=Data((0..<3200).map{UInt8(($0*7+3)%251)})
@@ -103,6 +104,36 @@ func sessionCacheRecoveryChecks(base:URL)throws->[String:Any] {
     try expectFailure(queuedLoss.lastPathComponent,"cache_recovery_offered_bytes_mismatch"){_ = try recoverInterruptedSessionCache(at:queuedLoss)}
     guard try Data(contentsOf:queuedLoss.appendingPathComponent("mic-raw-manifest.json"))==queuedBefore else{throw Failure(code:"cache_recovery_offered_loss_mutated")}
     checks.append("known_queued_bytes_missing_reject_sealing")
+
+    // A manifest that already records a fault: later tracks' audio is verified
+    // once per run, the verdict repeats unchanged, and its diagnostic is not rewritten.
+    let faulted=folder();try FileManager.default.createDirectory(at:faulted,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+    let faultedMicPCM=Data((0..<3200).map{UInt8(($0*7+"mic".utf8.count)%251)})
+    _ = try manifest(faulted,track:"mic",bytes:3200,fileBytes:3200,committed:0,ended:false,hash:digest(faultedMicPCM))
+    _ = try manifest(faulted,track:"reference",bytes:3200,fileBytes:3200,committed:0,ended:false)
+    var faultedReference=try JSONSerialization.jsonObject(with:Data(contentsOf:faulted.appendingPathComponent("reference-manifest.json"))) as! [String:Any]
+    faultedReference["error"]="cache_audio_timing_mismatch"
+    try JSONSerialization.data(withJSONObject:faultedReference,options:[.sortedKeys]).write(to:faulted.appendingPathComponent("reference-manifest.json"),options:.atomic)
+    func faultedFiles()throws->[String:Data] {
+        var files:[String:Data]=[:]
+        for name in try FileManager.default.contentsOfDirectory(atPath:faulted.path) where !name.hasPrefix(".") {files[name]=try Data(contentsOf:faulted.appendingPathComponent(name))}
+        return files
+    }
+    guard sessionCacheMayNeedRecovery(at:faulted) else{throw Failure(code:"cache_recovery_faulted_not_scheduled")}
+    let scansBefore=SessionCacheKnownFaults.shared.fullScans
+    try expectFailure(faulted.lastPathComponent,"cache_recovery_existing_fault"){_ = try recoverInterruptedSessionCache(at:faulted)}
+    let firstVerdict=try faultedFiles()
+    for _ in 0..<3 {try expectFailure(faulted.lastPathComponent,"cache_recovery_existing_fault"){_ = try recoverInterruptedSessionCache(at:faulted)}}
+    let diagnostic=try JSONSerialization.jsonObject(with:Data(contentsOf:faulted.appendingPathComponent("journal-recovery-diagnostic.json"))) as? [String:Any]
+    guard SessionCacheKnownFaults.shared.fullScans-scansBefore==1,try faultedFiles()==firstVerdict,
+          diagnostic?["state"] as? String=="source_error",diagnostic?["code"] as? String=="cache_recovery_existing_fault" else{throw Failure(code:"cache_recovery_known_fault_rescanned")}
+    checks.append("known_fault_verdict_repeats_without_rereading_audio_or_rewriting_diagnostic")
+    // Any change in the folder means a full verification by the same rules again.
+    try Data(repeating:0x55,count:3200).write(to:faulted.appendingPathComponent("mic-000000.pcm"),options:.atomic)
+    try expectFailure(faulted.lastPathComponent,"cache_recovery_chunk_integrity"){_ = try recoverInterruptedSessionCache(at:faulted)}
+    let changedDiagnostic=try JSONSerialization.jsonObject(with:Data(contentsOf:faulted.appendingPathComponent("journal-recovery-diagnostic.json"))) as? [String:Any]
+    guard SessionCacheKnownFaults.shared.fullScans-scansBefore==2,changedDiagnostic?["code"] as? String=="cache_recovery_chunk_integrity" else{throw Failure(code:"cache_recovery_changed_fault_not_rescanned")}
+    checks.append("changed_faulted_folder_is_verified_again")
     return ["type":"session_cache_recovery_checks","assertions":checks.count,"checks":checks,"capture":false,"network":false,"cloud_asr":false,"transcription_started":false,"pcm_mutated":false,"transcript_mutated":false]
 }
 

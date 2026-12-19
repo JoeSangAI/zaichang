@@ -53,13 +53,10 @@ enum MeetingCoarseAudioInput {
                 guard chunk["index"] as? Int==index,chunk["start_sample"] as? Int==cursor/2,
                       let count=chunk["bytes"] as? Int,count>0,count<=320000,count%2==0 else{throw Failure(code:"coarse_audio_invalid")}
                 guard cursor<=written-count else{throw Failure(code:"coarse_audio_invalid")}
-                let file=meeting.directory.appendingPathComponent(source+String(format:"-%06d.pcm",index))
-                let attrs=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
-                guard attrs.isRegularFile==true,attrs.isSymbolicLink != true,(attrs.fileSize ?? 0)>=count else{throw Failure(code:"coarse_audio_changed")}
-                let handle=try FileHandle(forReadingFrom:file)
-                defer{try? handle.close()}
-                let data=try handle.read(upToCount:count) ?? Data()
-                guard data.count==count else{throw Failure(code:"coarse_audio_changed")}
+                let logical=meeting.directory.appendingPathComponent(source+String(format:"-%06d.pcm",index))
+                // Sealed chunks may be stored as lossless FLAC; the worker decodes them itself.
+                guard let file=MeetingAudioChunkFile.storedURL(logical) else{throw Failure(code:"coarse_audio_changed")}
+                let data=try MeetingAudioChunkFile.readPrefix(logical,bytes:count,code:"coarse_audio_changed")
                 if let hash=chunk["sha256"] as? String {guard MeetingSpeakerReconciliation.hash(data)==hash else{throw Failure(code:"coarse_audio_changed")}}
                 else {guard chunk["sha256"]==nil,index==chunks.count-1,(allowUnsealed && manifest["ended"] as? Bool==false) || SpeakerRefinementArtifact.isRecoveredTranscription(manifest) else{throw Failure(code:"coarse_audio_invalid")}}
                 if cursor<cap {
@@ -96,8 +93,9 @@ enum InterruptedTidyUp {
     static let maximumIdleResumes=2
     /// Stopped by circumstance (the app going away, the line, the service), not by the person or the content.
     static func passing(_ error:String)->Bool {
-        ["previous_attempt_unknown","timeout","wall_timeout","provider_timeout","provider_connection_unavailable","provider_dns_unavailable",
-         "provider_tls_unavailable","provider_unavailable","coarse_key_unavailable","provider_http_429"].contains(error) || error.hasPrefix("provider_http_5")
+        ["timeout","wall_timeout","provider_timeout","provider_connection_unavailable","provider_dns_unavailable",
+         "provider_tls_unavailable","provider_unavailable","coarse_key_unavailable","provider_http_429",
+         "provider_arrearage"].contains(error) || error.hasPrefix("provider_http_5")
     }
     /// The Mac has no way out at the moment. Such a try says nothing about the meeting: it is not counted,
     /// and the rest wait for the next launch or the next tidy-up that gets through.
@@ -112,12 +110,31 @@ enum InterruptedTidyUp {
         }
         return (status["automatic_resumes"] as? Int ?? 0)<maximumIdleResumes || finishedWindows>(status["automatic_resume_windows"] as? Int ?? 0)
     }
-    /// The meeting's session when its tidy-up was interrupted and may be carried on. Reads three small files.
+    /// A provider may have received the audio even when the worker had no reply.
+    /// A later launch may continue unfinished work, never grant a manual retry.
+    static func hasUncertainAudio(_ progress:[String:Any])->Bool {
+        func held(_ value:[String:Any])->Bool {
+            if value["status"] as? String=="reserved_unknown" {return true}
+            let children=value["repair_batches"] as? [String:[String:Any]] ?? [:]
+            return children.values.contains{$0["status"] as? String=="reserved_unknown"}
+        }
+        return (progress["segments"] as? [String:[String:Any]] ?? [:]).values.contains(where:held)
+    }
+    /// The meeting's session when its tidy-up was interrupted and may be carried on.
     static func session(of meeting:CachedMeeting)->String? {
         guard let status=try? MeetingCoarseAudioInput.object(meeting.directory.appendingPathComponent(statusFile),limit:64*1024),
               let session=(try? meeting.metadata())?["session"] as? String,
-              resumable(status:status,session:session,finishedWindows:Delegate.coarseCompletedWindows(meeting.directory) ?? 0) else{return nil}
-        return session
+              status["session"] as? String==session,
+              ["running","failed"].contains(status["state"] as? String ?? "") else{return nil}
+        let ledger=meeting.directory.appendingPathComponent("coarse-audio-progress.json")
+        var finished=0
+        if FileManager.default.fileExists(atPath:ledger.path) {
+            guard let progress=try? SpeakerRefinement.object(ledger,limit:32*1024*1024),
+                  progress["session"] as? String==session,progress["cache_id"] as? String==meeting.id,
+                  !hasUncertainAudio(progress) else{return nil}
+            finished=(progress["status"] as? [String:Any])?["completed"] as? Int ?? 0
+        }
+        return resumable(status:status,session:session,finishedWindows:finished) ? session:nil
     }
 }
 
@@ -139,6 +156,7 @@ extension Delegate {
         if code=="provider_dns_unavailable" {return "整理服务地址解析失败，请检查网络；原音与原文保留"}
         if code=="provider_tls_unavailable" {return "整理服务安全连接失败；原音与原文保留"}
         if code=="provider_connection_unavailable" {return "整理服务连接中断，可重试；原音与原文保留"}
+        if code=="provider_arrearage" {return "千问余额不足，录音和原文已保存，充值后会自动补整理"}
         if code=="provider_http_400" || code=="provider_http_404" {return "整理服务暂不支持本次请求，已有文字保留"}
         if code=="provider_http_401" || code=="provider_http_403" {return "整理服务无访问权限，请检查服务设置"}
         if code=="coarse_audio_incomplete" {return "录音尚有文字待补齐，暂未整理"}
@@ -168,12 +186,16 @@ extension Delegate {
                 do {
                     let data=try result.get()
                     guard manualState()==namesBefore else{throw Failure(code:"acoustic_names_changed")}
-                    guard let meeting=try cachedMeetings(in:folder.deletingLastPathComponent()).first(where:{$0.id==folder.lastPathComponent}) else{throw Failure(code:"acoustic_meeting_missing")}
+                    guard let meeting=try cachedMeeting(in:folder.deletingLastPathComponent(),id:folder.lastPathComponent) else{throw Failure(code:"acoustic_meeting_missing")}
                     let events=try meeting.events(includeAutomaticRefinement:false),hashes=try meeting.transcriptHashes()
                     let prepared=try SpeakerRefinementArtifact.prepareValidated(data:data,events:events,sourceHashes:hashes,directory:folder,cacheID:meeting.id)
                     try job.commitIfCurrent(returned) {try SpeakerRefinementArtifact.writePrepared(prepared)}
+                    // A text job can fail or outlive its document. Its local
+                    // projection still needs one independent name pass.
+                    let owed=try? SavedVoiceTicket.record(folder,session:session)
                     try job.prepareNextProcess(returned)
                     DispatchQueue.main.async {
+                        if let owed {self.voiceprintManagementOwner.deferredVoice.enqueue(owed)}
                         if self.currentCacheID==meeting.id,self.activeSession==session {
                             self.refreshSpeakerRefinementProjection(cacheID:meeting.id,session:session)
                         }
@@ -215,6 +237,7 @@ extension Delegate {
         // The tidy-up reconciles voices against the names saved when it starts;
         // a voice check landing midway would redraw and re-save them. It runs
         // again once the tidy-up has finished.
+        owner.deferredVoice.cancel()
         if !isSavedScope {cancelVoiceCheck()}
         if trigger=="manual_retry" {speakerRefinementNeedsRetry=false}
         owner.savedCoarseJobs.removeValue(forKey:cacheID)
@@ -232,7 +255,7 @@ extension Delegate {
         saveCoarseStatus(cacheID:cacheID,session:session,state:"running",automaticResume:trigger=="interrupted_resume")
         if !isSavedScope {
             observeCoarseProgress(cacheID:cacheID,session:session,token:token,job:job)
-            diagnostic.stringValue="正在整理暂停前的内容…";updateUI();refreshOpenSpeakerReview()
+            diagnostic.stringValue="正在整理已录内容…";updateUI();refreshOpenSpeakerReview()
         }
         let prepareSavedNames:(@escaping (Result<Void,Error>)->Void)->Void = { completion in
             if isSavedScope {completion(.success(()))}
@@ -252,7 +275,7 @@ extension Delegate {
             self.cacheWriteQueue.async {
                 guard job.isCurrent(token) else{return}
                 do {
-                    guard let meeting=try cachedMeetings(in:base).first(where:{$0.id==cacheID}) else{throw Failure(code:"coarse_meeting_missing")}
+                    guard let meeting=try cachedMeeting(in:base,id:cacheID) else{throw Failure(code:"coarse_meeting_missing")}
                     let metadata=try meeting.metadata()
                     guard metadata["session"] as? String==session,metadata["cloud_session_authorized"] as? Bool==true,
                           metadata["asr_destination"] as? String==ModelRoutes.dashScopeHost else{throw Failure(code:"coarse_cloud_scope_missing")}
@@ -263,8 +286,9 @@ extension Delegate {
                     var request=try JSONSerialization.jsonObject(with:JSONEncoder().encode(payload)) as! [String:Any]
                     request["audio_tracks"]=try MeetingCoarseAudioInput.tracks(meeting:meeting,events:events,allowUnsealed:allowUnsealed,cutoff:boundary)
                     request["run_id"]=token.uuidString
-                    // Carrying on an interrupted run asks again for the windows it left unanswered, as the retry button does.
-                    request["allow_retry"]=trigger=="manual_retry" || trigger=="interrupted_resume"
+                    // Continuing a saved batch does not grant permission to resend
+                    // a paid window that has no definitive receipt.
+                    request["allow_retry"]=trigger=="manual_retry"
                     request["cache_dir"]=folder.path
                     var signatureInput=request
                     for name in ["run_id","source_sha256","snapshot_sha256","allow_retry"] {signatureInput.removeValue(forKey:name)}
@@ -363,7 +387,7 @@ extension Delegate {
     func continuePendingCoarseBatch(cacheID:String,session:String) {
         // Every tidy-up ends here; with none queued for this meeting, the next interrupted one may start.
         let owner=workspaceOwner ?? self
-        defer {DispatchQueue.main.async{[weak owner] in owner?.resumeInterruptedTidyUps()}}
+        defer {DispatchQueue.main.async{[weak owner] in owner?.drainDeferredVoice();owner?.resumeInterruptedTidyUps()}}
         guard !quitting,!meetingDeletionBusy,
               let cutoff=(workspaceOwner ?? self).pendingCoarseCutoffs.removeValue(forKey:cacheID) else{return}
         if currentCacheID==cacheID,activeSession==session {
@@ -466,7 +490,7 @@ extension Delegate {
 @MainActor
 func automaticAcousticMeetingCheck(directory:URL) async throws->[String:Any] {
     guard Credential.offline,directory.path.contains("/.runtime/automatic-speakers-"),
-          let meeting=try cachedMeetings(in:directory.deletingLastPathComponent()).first(where:{$0.id==directory.lastPathComponent}),
+          let meeting=try cachedMeeting(in:directory.deletingLastPathComponent(),id:directory.lastPathComponent),
           let session=try meeting.metadata()["session"] as? String else{throw Failure(code:"acoustic_check_scope")}
     let raw=try meeting.events(includeAutomaticRefinement:false),before=try meeting.transcriptHashes()
     let readingBefore=MeetingCoarseRefinement.loadApply(events:raw,directory:directory,session:session,cacheID:meeting.id,transcriptHashes:before)

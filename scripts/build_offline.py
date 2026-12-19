@@ -67,20 +67,30 @@ def source_file(name):
 icon_source=native/'assets/MeetingAssistantIcon.icns';icon_target=app/'Contents/Resources/MeetingAssistantIcon.icns'
 icon_target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(icon_source,icon_target)
 if not args.helper_only:
- ui=['RecordingAttention','TranscriptReplayProfile','RecordingAttentionChecks','MeetingCoarseRefinement','MeetingCoarseRefinementChecks','MeetingCoarseRefinementUI','MeetingCoarseRefinementUIChecks','MeetingArchiveUI','MeetingArchiveUIChecks','OfflineSpeakerBackend','WholeMeetingSpeakerRefinement','SpeakerRefinement','SpeakerRefinementChecks','SpeakerRefinementArtifact','SpeakerRefinementArtifactChecks','SpeakerRefinementJob','SpeakerRefinementJobChecks','MeetingSpeakerRefinementUI','MeetingSpeakerRefinementUIChecks','MeetingAudioAssets','MeetingAudioAssetsChecks','MeetingAudioAssetsUI','MeetingAudioAssetsUIChecks','VoiceprintAcousticContext','HistoricalVoiceLearning','HistoricalVoiceLearningChecks','MeetingSidebarSizing','MeetingFilesExport','MeetingFilesExportChecks','MeetingLibraryManagement','SpeakerConfirmationUI','SpeakerConfirmationChecks','SharedPersonIdentity','SharedPersonIdentityChecks','VoiceprintLearningChecks','LocalSemanticNames','MeetingDeletion','MeetingLibraryActions','MeetingLibraryChecks','MeetingAgentContext','MeetingAgentContextChecks','VoiceprintRecommendations','VoiceprintRecommendationUI','VoiceprintRecommendationChecks','MeetingAbsoluteTime','SessionSpeakerKey','RecordingStartChoice','RecordingDashboard','RecordingDashboardChecks','CoarseProgressChecks','StartupFlowChecks','MeetingVisualStyle','SpeakerAudioPreview','SpeakerAudioPreviewChecks','MinimalSpeakerUI','MeetingCardSummary','SpeakerReview','SpeakerReviewChecks','MeetingAutoTitle','MeetingAutoTitleFixture','MinimalUIFlowChecks','MeetingTitleUI','MeetingRecordDetails','IncrementalTranscript','SpeakerHistoryChecks','AudioSourceIdentity','RecordingControlChecks','WorkspaceChecks','MeetingWorkspace','MeetingWorkspaceTranscriptionStopChecks','MergedMeetingChecks','TranscriptTimeline','RealtimeTimelineChecks','ReviewRender','WallClockFixture','MeetingUIModel','IdentityArchive','BalanceClient','ProfileArchiveStore','LocalSpeakerBackend','SpeakerPipeline','SessionRecovery','RecordingJournal','SessionCacheRecoveryChecks','CapturePrimitives','PipelineFixture','ASRDecoder','SpeakerEmbeddingBackend','OfflineQASupport','MeetingTranslation','MeetingTranslationChecks','MeetingAssistantUI'];binary=work/'MeetingAssistant'
+ ui=['RecordingAttention','TranscriptReplayProfile','RecordingAttentionChecks','MeetingCoarseRefinement','MeetingCoarseRefinementChecks','MeetingCoarseRefinementUI','MeetingCoarseRefinementUIChecks','MeetingArchiveUI','MeetingArchiveUIChecks','OfflineSpeakerBackend','WholeMeetingSpeakerRefinement','SpeakerRefinement','SpeakerRefinementChecks','SpeakerRefinementArtifact','SpeakerRefinementArtifactChecks','SpeakerRefinementJob','SpeakerRefinementJobChecks','MeetingSpeakerRefinementUI','MeetingSpeakerRefinementUIChecks','MeetingAudioAssets','MeetingAudioAssetsChecks','MeetingAudioAssetsUI','MeetingAudioAssetsUIChecks','VoiceprintAcousticContext','HistoricalVoiceLearning','HistoricalVoiceLearningChecks','MeetingSidebarSizing','MeetingFilesExport','MeetingFilesExportChecks','MeetingLibraryManagement','SpeakerConfirmationUI','SpeakerConfirmationChecks','SharedPersonIdentity','SharedPersonIdentityChecks','VoiceprintLearningChecks','LocalSemanticNames','MeetingDeletion','MeetingLibraryActions','MeetingLibraryChecks','MeetingAgentContext','MeetingAgentContextChecks','VoiceprintRecommendations','VoiceprintRecommendationUI','VoiceprintRecommendationChecks','MeetingAbsoluteTime','SessionSpeakerKey','RecordingStartChoice','RecordingDashboard','RecordingDashboardChecks','CoarseProgressChecks','StartupFlowChecks','MeetingVisualStyle','SpeakerAudioPreview','SpeakerAudioPreviewChecks','MinimalSpeakerUI','MeetingCardSummary','SpeakerReview','SpeakerReviewChecks','MeetingAutoTitle','MeetingAutoTitleFixture','MinimalUIFlowChecks','MeetingTitleUI','MeetingRecordDetails','IncrementalTranscript','SpeakerHistoryChecks','AudioSourceIdentity','RecordingControlChecks','WorkspaceChecks','MeetingWorkspace','MeetingWorkspaceTranscriptionStopChecks','MergedMeetingChecks','TranscriptTimeline','RealtimeTimelineChecks','ReviewRender','WallClockFixture','MeetingUIModel','IdentityArchive','BalanceClient','ProfileArchiveStore','LocalSpeakerBackend','SpeakerPipeline','SessionRecovery','RecordingJournal','MeetingAudioChunkFile','MeetingAudioChunkChecks','SessionCacheRecoveryChecks','CapturePrimitives','PipelineFixture','ASRDecoder','SpeakerEmbeddingBackend','OfflineQASupport','MeetingTranslation','MeetingTranslationChecks','MeetingAssistantUI'];binary=work/'MeetingAssistant'
  ui_sources=work/'ui-sources';ui_sources.mkdir(parents=True,exist_ok=True)
  for stale in ui_sources.glob('*.swift'):stale.unlink()
  ui+=['MeetingAssistantLinks','MeetingMarkdown','MeetingMarkdownChecks','MeetingAgentPanel','MeetingAgentBridge','MeetingAgentChecks']
  ui+=['RuntimeConfiguration','RuntimeConfigurationChecks','MeetingMinutes','MeetingMinutesUI','MeetingMinutesChecks','EditionUIChecks','FirstRunGuide','AppUpdate','AppUpdateChecks']
  ui+=['MeetingNotes','MeetingNotesUI','MeetingNotesChecks']
+ ui+=['CallPromptShared','CallPromptMain']
  ui+=['MeetingSpeechIntervals','MeetingAcousticRefinement','MeetingVoiceCheck','MeetingVoiceCheckUI','MeetingVoiceCheckChecks','SavedVoiceRecognition','SavedVoiceRecognitionUI','SavedVoiceRecognitionChecks','VoiceSuggestionPersistenceChecks','HistoricalVoiceEnrollment','VoiceprintAutomaticLearning','VoiceprintAutomaticLearningChecks']
  for name in ui:shutil.copy2(source_file(name),ui_sources/(name+'.swift'))
  subprocess.run(['xcrun','swiftc','-whole-module-optimization','-parse-as-library','-swift-version','5','-module-cache-path',str(work/'module-cache'),*[str(ui_sources/(f+'.swift')) for f in ui],'-o',str(binary)],check=True)
  shutil.copy2(binary,app/'Contents/MacOS/MeetingAssistant')
+ # 来电提示: a small login item that only watches which apps hold the microphone.
+ sentinel_sources=['MeetingVisualStyle','CallPromptShared','CallPromptSentinel']
+ shutil.copy2(source_file('CallPromptSentinel'),ui_sources/'CallPromptSentinel.swift')
+ sentinel_binary=work/'CallPromptSentinel'
+ subprocess.run(['xcrun','swiftc','-O','-parse-as-library','-swift-version','5','-module-cache-path',str(work/'module-cache'),*[str(ui_sources/(f+'.swift')) for f in sentinel_sources],'-o',str(sentinel_binary)],check=True)
+ sentinel_app=app/'Contents/Library/LoginItems/在场来电提示.app'
+ if sentinel_app.exists(): shutil.rmtree(sentinel_app)
+ (sentinel_app/'Contents/MacOS').mkdir(parents=True)
+ shutil.copy2(sentinel_binary,sentinel_app/'Contents/MacOS/CallPromptSentinel')
 if not args.ui_only:
  h=work/'harness';s=h/'Sources/IntegratedCapture';s.mkdir(parents=True,exist_ok=True)
  for stale in s.glob('*.swift'):stale.unlink()
- files=['MeetingCoarseRefinement','OfflineSpeakerBackend','WholeMeetingSpeakerRefinement','SpeakerRefinement','SpeakerRefinementArtifact','VoiceprintAcousticContext','HistoricalVoiceLearning','MeetingAbsoluteTime','SessionSpeakerKey','CaptureSafetyChecks','SpeakerHistoryChecks','SourcePipelineFixture','AudioSourceIdentity','ProcessAudioSources','SourceCaptureSession','EchoPreprocessor','TranscriptTimeline','LocalSpeakerBackend','SpeakerPipeline','SessionRecovery','RecordingJournal','SessionCacheRecoveryChecks','CapturePrimitives','PipelineFixture','ASRDecoder','SpeakerEmbeddingBackend','IndependentClockFixture','OfflineSpeechProbe','BufferedCaptureFixture','PublicAudioTrial','LocalRecording','MeetingCapture','NetworkRecoveryFixture']
+ files=['MeetingCoarseRefinement','OfflineSpeakerBackend','WholeMeetingSpeakerRefinement','SpeakerRefinement','SpeakerRefinementArtifact','VoiceprintAcousticContext','HistoricalVoiceLearning','MeetingAbsoluteTime','SessionSpeakerKey','CaptureSafetyChecks','SpeakerHistoryChecks','SourcePipelineFixture','AudioSourceIdentity','ProcessAudioSources','SourceCaptureSession','EchoPreprocessor','TranscriptTimeline','LocalSpeakerBackend','SpeakerPipeline','SessionRecovery','RecordingJournal','MeetingAudioChunkFile','MeetingAudioChunkChecks','SessionCacheRecoveryChecks','CapturePrimitives','PipelineFixture','ASRDecoder','SpeakerEmbeddingBackend','IndependentClockFixture','OfflineSpeechProbe','BufferedCaptureFixture','PublicAudioTrial','LocalRecording','MeetingCapture','NetworkRecoveryFixture']
  files+=['RuntimeConfiguration','RuntimeConfigurationChecks']
  files+=['SavedVoiceRecognition','MeetingAcousticRefinement','MeetingVoiceCheck','MeetingSpeechIntervals']
  for f in files:shutil.copy2(source_file(f),s/(f+'.swift'))
@@ -138,6 +148,17 @@ helper_plist=helper/'Contents/Info.plist'
 helper_plist.write_bytes(plistlib.dumps(helper_info,sort_keys=True))
 subprocess.run(['codesign','--force','--sign','-',str(helper)],check=True)
 
+def sentinel_info(main):
+ # Same data folder and build as 在场, so the two find each other and update together.
+ return {
+  'CFBundleExecutable':'CallPromptSentinel',
+  'CFBundleIdentifier':main['CFBundleIdentifier']+'.call-prompt',
+  'CFBundleName':'在场来电提示','CFBundleDisplayName':'在场来电提示',
+  'CFBundlePackageType':'APPL','CFBundleDevelopmentRegion':'zh_CN','CFBundleLocalizations':['zh-Hans'],
+  'CFBundleShortVersionString':main['CFBundleShortVersionString'],'CFBundleVersion':main['CFBundleVersion'],
+  'DataRootName':main['DataRootName'],'LSMinimumSystemVersion':'15.0','LSUIElement':True,'NSHighResolutionCapable':True,
+ }
+
 info={
  'CFBundleExecutable':'MeetingAssistant',
  'CFBundleIdentifier':'com.joesang.zaichang.standalone.development-qa',
@@ -166,6 +187,11 @@ info={
  'NSAudioCaptureUsageDescription':helper_info['NSAudioCaptureUsageDescription'],
 }
 (app/'Contents/Info.plist').write_bytes(plistlib.dumps(info,sort_keys=True))
+sentinel_app=app/'Contents/Library/LoginItems/在场来电提示.app'
+if not (sentinel_app/'Contents/MacOS/CallPromptSentinel').is_file():
+ raise RuntimeError('缺少来电提示登录项，请完整重建')
+(sentinel_app/'Contents/Info.plist').write_bytes(plistlib.dumps(sentinel_info(info),sort_keys=True))
+subprocess.run(['codesign','--force','--sign','-',str(sentinel_app)],check=True)
 runtime=app/'Contents/Resources/Runtime'
 if runtime.is_symlink(): runtime.unlink()
 elif runtime.is_dir(): shutil.rmtree(runtime)

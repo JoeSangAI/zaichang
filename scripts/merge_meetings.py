@@ -22,6 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+import audio_chunks  # noqa: E402  (recording chunks may be stored as FLAC)
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CACHE_ROOT = Path.home() / "Library/Application Support/ZaichangStandalone/SessionCache"
@@ -574,9 +579,10 @@ def _audio_source(cache: Path, track: str) -> tuple[dict[str, Any], list[bytes]]
                 raise ValueError(f"Invalid empty tail chunk: {cache.name}/{track}")
             continue
         filename = cache / f"{track}-{index:06d}.pcm"
-        if filename.is_symlink() or not filename.is_file():
+        stored = audio_chunks.stored_path(filename)
+        if stored is None:
             raise ValueError(f"Missing or unsafe source PCM: {filename.name}")
-        data = filename.read_bytes()
+        data = audio_chunks.read_chunk(filename)
         if len(data) != count:
             raise ValueError(f"PCM byte count changed: {cache.name}/{track}")
         expected = chunk.get("sha256")

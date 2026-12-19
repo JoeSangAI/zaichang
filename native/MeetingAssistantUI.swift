@@ -114,11 +114,16 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     let autoTitle=MeetingAutoTitle();var titleProvider:MeetingTitleProvider?;var titleTextAllowed=false;var titleTask:Task<Void,Never>?;var titleRevision=0;var titleProviderFactory:((String)->MeetingTitleProvider)?;var owedTitleTask:Task<Void,Never>?;var owedTitleLastPass=0.0;var owedTitlePassInterval=600.0
     var finalTitleTasks:[String:Task<Void,Never>]=[:]
     var isHistoryReader=false;weak var workspaceOwner:Delegate?;var historyReader:Delegate?;var historyReaderShell:NSWindow?;var retiringReaders:[(reader:Delegate,shell:NSWindow?,deadline:Date)]=[];let unfinishedRebuildJob=CacheReadJob();var unfinishedRebuildBusy=false;var unfinishedRebuildTried=Set<String>();var unfinishedRebuildFolders:[String:URL]=[:]
+    var codexLogin:Process?;var settingsCheck:URLSessionDataTask?;var settingsRequest=UUID();var codexProbeID=UUID()
     var recordingLiveDot:RecordingLiveDot?;var recordingCapsuleWidth:NSLayoutConstraint?;var firstRunGuide:FirstRunGuide?;var recordingModeChip:RecordingModeChip?;var readingAlignedRows:[NSStackView]=[];var settingsLayoutFrames:[(NSView,NSRect)]=[];var settingsRows:[SettingsRow]=[];var settingsCodexState:NSTextField?;var settingsCodexButton:NSButton?;var notesTransportStack:NSStackView?;var meetingEyebrow:NSTextField?;var emptyFilesButton:NSButton?;var emptyTranscribeButton:NSButton?;var window:NSWindow!;var sheet:NSPanel!;var key:NSSecureTextField!;var keyLabel:NSTextField!;var setupMessage:NSTextField!;var savedLabel:NSTextField!;var save:NSButton!;var change:NSButton!
     var historyButton:NSButton?;var panelHeaderItem:NSToolbarItem?;var panelHeaderMeasuredToggle:CGFloat?;var updatePillView:NSView?;var panelHeaderHost:NSView?;var panelHeaderWidth:NSLayoutConstraint?;var sidebarColumn:NSStackView?;var newButton:NSButton?;var archiveButton:NSButton?;var heading:NSTextField!;var source:NSTextField!;var meter:NSTextField!;var action:NSButton!;var output:NSTextView!;var scroll:NSScrollView!;var empty:NSTextField!;var latest:NSButton!;var footerDetails:NSButton!;var settingsCancel:NSButton!;var diagnostic:NSTextField!
     var phase=UIState();var child:Process?;var quitting=false;var mock=false;var timer:Timer?;var mockTick=0;let vault=MockVault()
     var terminationJobsPending=0;var terminationReplyPending=false;var terminationWriteBarrierStarted=false
     var terminationReplyOverride:(()->Void)?
+    var callLaunch:CallPromptLaunch?
+    var callReleasedGeneration:UUID?
+    var startupHandoffFixture:(([String:Any],CallPromptCapture)->Void)?
+    var callPromptActivityFixture:(()->[CallPromptObservation])?
     var workerGeneration=UUID();var workerExitReceived=false;var workerEOFReceived=false
     var pending=Data();var buffer=Data();let readLock=NSLock();var drainScheduled=false;var transcriptRenderScheduled=false;var transcriptRenderPending=false;var lastTranscriptRender=Date.distantPast;var transcriptProjectionComputations=0;var spokenRowsCache:[String:(revision:Int,correctionRevision:Int,rows:[(String,[String:Any])])]=[:]
     var incrementalTranscript=IncrementalTranscript();var dirtyTranscriptParents:Set<String>=[];var dirtyTranscriptQueue:[String]=[];var dirtyTranscriptQueueIndex=0;var fullRefreshBlocksByParent:[String:[TranscriptRenderedBlock]]=[:];var fullRefreshGeneration=0;var indexedCorrectionRevision=0;var fullRefreshAtomsReady=false;var fullRefreshBuildInFlight=false;var nonFinalTranscriptParents=Set<String>();var fullTranscriptRefreshPending=false
@@ -157,6 +162,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     var quickVoiceUndoScope:(session:String,cache:String,generation:Int,revision:Int)?;var quickVoiceUndoPending=false
     var voiceprintService:VoiceprintRecommendationService?;var voiceprintCandidates:[SessionSpeakerKey:VoiceprintRecommendation]=[:];var voiceprintSuggestionArchive:VoiceprintArchive?;var voiceprintGeneration=0;var voiceprintStatus=""
     let savedVoiceRecognitionJob=SpeakerRefinementJob(timeout:120)
+    let deferredVoice=DeferredVoiceWork()
+    var contextProjectionOnly=false
+    var savedVoicePass:(cacheID:String,session:String,generation:Int,revision:Int,token:UUID)?
     let voiceCheckJob=SpeakerRefinementJob(timeout:MeetingVoiceCheck.helperTimeout);var voiceCheckPending:DispatchWorkItem?;var voiceCheckRunning:String?;var lastLiveVoiceCheck=Date.distantPast
     var savedVoiceRecognitionExecutorOverride:((SavedVoiceRecognitionRequest,UUID,@escaping(UUID,Result<Data,Error>)->Void)->Void)?
     var workerInput:FileHandle?;var activeSession:String?;var identitySnapshot:[String:Any]?;var humanIdentityAuthorized=false;var identityBusy=false;var profileStore:ProfileArchiveStore?;var balanceState=BalanceSnapshotState();var balanceCredentials:BalanceCredentials?;var balancePermission=false;var lastWorkerManual:[String:String]=[:]
@@ -225,6 +233,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         layoutWorkspace();updateUI();configureVoiceprintRecommendations();configureMeetingContext();reconcileDeletedMeetingProjections()
         showMissingCredentialHintIfNeeded()
         if previewRenderOnly {return}
+        configureCallPrompt()
         reloadLibrary(selectRecent:true);presentFirstRunGuideIfNeeded();AppUpdater.shared.start(owner:self)
         if !mock && Bundle.main.object(forInfoDictionaryKey:"LocalRecordingAllowed") as? Bool != true {refreshCloudBudget()}
         if !mock && Bundle.main.object(forInfoDictionaryKey:"LocalRecordingAllowed") as? Bool==true {return}
@@ -284,7 +293,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         // Recording-only vs transcribing is chosen where a recording starts, not here.
         sheet=FocusPanel(contentRect:NSRect(x:0,y:0,width:520,height:200),styleMask:[.titled,.closable],backing:.buffered,defer:false);sheet.title="设置";sheet.delegate=self;sheet.autorecalculatesKeyViewLoop=false
         (sheet as? FocusPanel)?.onEscape={[weak self] in self?.cancelSettingsEdit()}
-        // Back from the Terminal after connecting Codex, the assistant row says so without reopening Settings.
+        // Back from the browser after connecting Codex, the assistant row says so without reopening Settings.
         NotificationCenter.default.addObserver(forName:NSApplication.didBecomeActiveNotification,object:nil,queue:.main){[weak self] _ in
             MainActor.assumeIsolated {if self?.sheet?.isVisible==true {self?.refreshCodexRow()}}
         }
@@ -308,6 +317,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         var rows:[SettingsRow]=[SettingsRow(name:keyLabel,value:savedLabel,button:change),
                                 SettingsRow(name:name(AssistantProfile.name),value:assistantState,button:codex),
                                 SettingsRow(name:name("版本"),value:version,button:update)]
+        if callPromptAvailable {rows.insert(SettingsRow(name:name("来电提示"),value:value(callPromptStateText,"settings-call-prompt-state"),button:button(callPromptButtonTitle,"settings-call-prompt",#selector(toggleCallPrompt))),at:rows.count-1)}
         if mock || humanIdentityAuthorized {rows.append(SettingsRow(name:name("人物资料"),value:value("本机保存的声音档案","settings-people-state"),button:button("管理…","settings-people",#selector(manageConsent))))}
         if !trialCandidate {rows.append(SettingsRow(name:name("账户余额"),value:value("用只读凭据查询百炼余额","settings-balance-state"),button:button("设置…","settings-balance",#selector(configureBalance))))}
         settingsRows=rows
@@ -369,11 +379,14 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     }
     /// The assistant row says whether Codex is there; checking runs `codex login status`, so it stays off the main thread.
     func refreshCodexRow() {
-        guard !mock,!offlineQA,let state=settingsCodexState,let button=settingsCodexButton else{return}
+        guard !mock,!offlineQA,codexLogin==nil,let state=settingsCodexState,let button=settingsCodexButton else{return}
+        let id=UUID();codexProbeID=id
         DispatchQueue.global(qos:.userInitiated).async {
             let status=FirstRunCodexProbe.status()
             DispatchQueue.main.async {
+                guard self.codexProbeID==id,self.codexLogin==nil else{return}
                 switch status {
+                case .checking:state.stringValue="暂时无法确认登录状态";button.title="重新检测";button.isHidden=false
                 case .ready:state.stringValue="已连接 Codex，可查资料、旁听";button.isHidden=true
                 case .needsLogin:state.stringValue="Codex 已安装，还没登录";button.title="登录 Codex";button.isHidden=false
                 default:state.stringValue="提问用百炼；连上 Codex 还能查资料、旁听";button.title="连接 Codex";button.isHidden=false
@@ -396,21 +409,33 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     @objc func saveKey() {
         if !editing {dismissSettings();return}
         let value=CredentialInput(raw:key.stringValue);guard value.issue==nil else {setupMessage.stringValue=value.issue!;return}
-        do {
-            if mock {try vault.save(value.normalized);precondition(vault.bytes==Data(value.normalized.utf8))}
-            else {guard authorized else {return};try Credential.save(value.normalized)}
-            key.stringValue="";setupMessage.stringValue="";editing=false;replacing=false;refreshSettings();clearMissingCredentialHint();sheet.makeFirstResponder(save)
-        } catch {setupMessage.stringValue=stored ? "没能更换密钥，原密钥仍可用。请重试。" : "没能保存密钥，请重试。"}
+        guard settingsCheck==nil else{return}
+        if mock {finishSettingsCheck(value.normalized,nil);return}
+        guard !offlineQA,!Credential.offline,authorized else{setupMessage.stringValue="当前版本不能联网验证密钥。";return}
+        let id=UUID();settingsRequest=id;key.isEnabled=false;save.isEnabled=false;setupMessage.stringValue="正在核对百炼账号…"
+        settingsCheck=BailianAccountCheck.start(value.normalized) {[weak self] issue in
+            guard let self,self.settingsRequest==id,self.editing else{return}
+            self.finishSettingsCheck(value.normalized,issue)
+        }
     }
+    func finishSettingsCheck(_ value:String,_ issue:String?) {
+        settingsCheck=nil;key.isEnabled=true;save.isEnabled=true
+        if let problem=issue ?? storeBailianKey(value) {setupMessage.stringValue=problem;sheet.makeFirstResponder(key);return}
+        key.stringValue="";setupMessage.stringValue="";editing=false;replacing=false;refreshSettings();sheet.makeFirstResponder(save)
+        if !mock {savedLabel.stringValue="百炼账号已验证，密钥已保存"}
+    }
+    func stopSettingsCheck() {settingsRequest=UUID();settingsCheck?.cancel();settingsCheck=nil;key.isEnabled=true}
     /// 取消 while replacing a saved key goes back to the saved row; with no key yet it closes the sheet.
     @objc func cancelSettingsEdit() {
+        stopSettingsCheck()
         guard stored,editing else {dismissSettings();return}
         editing=false;replacing=false;key.stringValue="";setupMessage.stringValue="";refreshSettings();sheet.makeFirstResponder(save)
     }
-    @objc func dismissSettings() {key.stringValue="";window.endSheet(sheet);sheet.orderOut(nil)}
+    @objc func dismissSettings() {stopSettingsCheck();codexProbeID=UUID();if let process=codexLogin,process.isRunning {process.terminate()};key.stringValue="";window.endSheet(sheet);sheet.orderOut(nil)}
     @objc func selectFixture() {fixtureBoard.clearContents();fixtureBoard.setString(fixtures[fixture.indexOfSelectedItem],forType:.string);sheet.makeFirstResponder(key)}
     @objc func failSave() {vault.failNext=true;setupMessage.stringValue="虚构测试：下次保存将失败，旧值保留。"}
     @objc func toggle() {
+        guard (workspaceOwner ?? self).callLaunch?.incoming==nil else{return}
         guard !(workspaceOwner ?? self).meetingDeletionBusy else{return}
         guard !audioAssetOperationBusy || (workspaceOwner ?? self).recordingBusy else{showTransientFeedback("录音文件正在保存，请稍后开始");return}
         if credentialReadJob.waiting {credentialReadJob.cancel();resumeBusy=false;processingAudio=false;phase.phase = .idle;phase.error="已取消连接";updateUI();return}
@@ -474,14 +499,20 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     }
     /// Recording only, or recording and transcribing: chosen where a recording starts.
     func setRecordingMode(localOnly:Bool){guard canSelectRecordingMode else{updateRecordingDashboard();return};modeUserSelected=true;localOnlyMode=localOnly;persistRecordingStartPreference();newRecordingPending=localOnlyMode;diagnostic.stringValue=localOnlyMode ? "只保存录音，不上传":"边录音，边生成文字";updateUI()}
+    func freshRecordingRequest(bundle:String,key:String?)->[String:Any] {
+        var request:[String:Any]=["key":key ?? "","bundle":bundle,"mic_enabled":true,"source_scope_confirmed":true,
+                                  "user_launch_confirmed":true,"candidate_mode":trialCandidate]
+        if key != nil {request["cloud_session_confirmed"]=true}
+        else {request["local_only"]=true;request["local_recording_confirmed"]=true;request["local_max_seconds"]=7200}
+        return request
+    }
     func beginLocalOnlyFlow(){
         guard !audioAssetOperationBusy else{showTransientFeedback("录音文件正在保存，请稍后开始");return}
         prepareAutomaticCapture()
         guard Bundle.main.object(forInfoDictionaryKey:"LocalRecordingAllowed") as? Bool==true else{newRecordingPending=true;phase.phase = .idle;diagnostic.stringValue="当前版本不支持录音，请更新应用";updateUI();return}
         titleProvider=nil;titleTextAllowed=false
         sessionLocalOnly=true;localOnlyMode=true;newRecordingPending=false;confirmedScope=true;useMic=true;phase=UIState();guard phase.start() else{return};activeSession=nil;absoluteTime=nil;resetVoiceprintRecommendations(session:nil);naming.reset();sourceActivity=SourceActivity();segments=[:];sequence=[];expandedParents=[:];transcriptCapacity.reset();transcriptLimitHit=false;recoveredArchiveText=nil;currentCacheID=nil;sessionSource=sourceName;source.stringValue=sourceName+" · 本地录音（不上传）";output.string="";empty.isHidden=false;updateUI()
-        let request:[String:Any]=["local_only":true,"local_recording_confirmed":true,"local_max_seconds":7200,"key":"","bundle":sourceBundle,"mic_enabled":true,"source_scope_confirmed":true,"user_launch_confirmed":true,"candidate_mode":trialCandidate]
-        startWorker(nil,overrideRequest:request)
+        startWorker(nil,overrideRequest:freshRecordingRequest(bundle:sourceBundle,key:nil))
     }
     func beginCloudSessionFlow(){
         guard !audioAssetOperationBusy else{showTransientFeedback("录音文件正在保存，请稍后开始");return}
@@ -493,12 +524,23 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         guard !credentialReadJob.busy else{phase.phase = .failed;phase.error="请先处理系统服务访问提示，或选择仅录音";updateUI();return}
         sessionLocalOnly=false;localOnlyMode=false
         newRecordingPending=false;phase=UIState();phase.phase = .connecting;phase.error=nil;diagnostic.stringValue="正在连接转写服务";credentialReadJob.onStateChange={ [weak self] in self?.updateUI() };updateUI()
-        credentialReadJob.run(timeout:Credential.promptTimeout,work:{if let fixture=fixture {return try fixture()};return try Credential.load()}){[weak self] result in guard let self=self else{return};switch result {case .success(let secret):guard let secret=secret,!secret.isEmpty else{self.phase.phase = .failed;self.phase.error="去设置里填写百炼密钥";self.updateUI();return};self.namelessCloudStart(secret);case .failure:self.phase.phase = .failed;self.phase.error="连接未完成，请处理系统访问提示后重试";self.updateUI()}}
+        let call=callLaunch.flatMap{$0.starting && $0.awaitingStart ? $0:nil}
+        credentialReadJob.run(timeout:Credential.promptTimeout,work:{
+            if let fixture=fixture {return try fixture()};return try Credential.load()
+        }){[weak self] result in
+            guard let self else{return}
+            if let call,!self.canOpenCall(call) {return}
+            switch result {
+            case .success(let secret):
+                guard let secret,!secret.isEmpty else{self.phase.phase = .failed;self.phase.error="去设置里填写百炼密钥";self.updateUI();return}
+                self.namelessCloudStart(secret)
+            case .failure:self.phase.phase = .failed;self.phase.error="连接未完成，请处理系统访问提示后重试";self.updateUI()
+            }
+        }
     }
     func namelessCloudStart(_ key:String){
         naming.reset();sourceActivity=SourceActivity();segments=[:];sequence=[];expandedParents=[:];transcriptCapacity.reset();transcriptLimitHit=false;currentCacheID=nil;activeSession=nil;absoluteTime=nil;resetVoiceprintRecommendations(session:nil);recoveredArchiveText=nil;showWholeTranscript=true;output.string="";empty.isHidden=false;sessionSource=sourceName;source.stringValue=sourceName+" · 实时转写";confirmedScope=true;useMic=true;phase.phase = .connecting;updateUI()
-        let request:[String:Any]=["key":key,"bundle":sourceBundle,"mic_enabled":true,"source_scope_confirmed":true,"user_launch_confirmed":true,"candidate_mode":trialCandidate,"cloud_session_confirmed":true]
-        startWorker(key,overrideRequest:request)
+        startWorker(key,overrideRequest:freshRecordingRequest(bundle:sourceBundle,key:key))
     }
     @objc func newMeeting(){
         guard !meetingDeletionBusy,!audioAssetOperationBusy else{return}
@@ -538,6 +580,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         speakerRefinementToken=nil;speakerRefinementScope=nil;speakerRefinementMessage=nil;coarseResultToken=nil
     }
     func cancelSpeakerRefinementForResume() {
+        deferredVoice.cancel()
         savedVoiceRecognitionJob.cancel()
         historyReader?.savedVoiceRecognitionJob.cancel()
         confirmationController?.cancelQuickInteraction();historyReader?.confirmationController?.cancelQuickInteraction()
@@ -580,7 +623,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
             self.cacheWriteQueue.async { [weak self] in
                 guard let self=self,self.speakerRefinementJob.isCurrent(token) else{return}
                 do {
-                    let item=try cachedMeetings(in:base).first{$0.id==cacheID}
+                    let item=try cachedMeeting(in:base,id:cacheID)
                     guard let meeting=item,meeting.directory.standardizedFileURL==folder.standardizedFileURL else{throw SpeakerRefinementArtifactError.invalidScope}
                     let metadata=try meeting.metadata()
                     guard metadata["session"] as? String==session else{throw SpeakerRefinementArtifactError.invalidScope}
@@ -714,7 +757,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         guard currentCacheID==cacheID,activeSession==session else{return}
         let base=recoveryBase()
         cacheReadJob.run(work:{
-            guard let item=try cachedMeetings(in:base).first(where:{$0.id==cacheID}) else{throw SpeakerRefinementArtifactError.invalidScope}
+            guard let item=try cachedMeeting(in:base,id:cacheID) else{throw SpeakerRefinementArtifactError.invalidScope}
             return try item.events()
         }){[weak self] result in
             guard let self=self,self.currentCacheID==cacheID,self.activeSession==session,
@@ -769,7 +812,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     func restoreRecoveryAudioConfirmed(_ item:CachedMeeting){
         let allowed=recoveryBase().appendingPathComponent(".retired")
         recoveryRestore?.isEnabled=false;diagnostic.stringValue="正在恢复录音"
-        cacheExportJob.run(work:{try restoreRetiredAudioAt(item.directory,sessionBase:self.recoveryBase(),allowedRetiredBase:allowed);return try cachedMeetings(in:self.recoveryBase()).first{$0.id==item.id}}){[weak self] result in
+        cacheExportJob.run(work:{try restoreRetiredAudioAt(item.directory,sessionBase:self.recoveryBase(),allowedRetiredBase:allowed);return try cachedMeeting(in:self.recoveryBase(),id:item.id)}){[weak self] result in
             guard let self=self else{return};switch result {
             case .success(let restored):if let restored=restored,let index=self.recoveries.firstIndex(where:{$0.id==item.id}) {self.recoveries[index]=restored;self.changeRecoverySelection()};self.diagnostic.stringValue="录音已恢复"
             case .failure(let error):self.diagnostic.stringValue=(error as? Failure)?.code=="cache_restore_conflict" ? "录音已存在，无需恢复":"录音恢复失败，请检查文件是否可访问";self.recoveryDetail?.stringValue=self.diagnostic.stringValue
@@ -859,27 +902,61 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         do {try input.write(contentsOf:JSONSerialization.data(withJSONObject:carryingSourceMutes(startRequest(secret)))+Data([10]));modelsPrepared=false}
         catch {phase.phase = .failed;phase.error="未能开始记录，请重试";updateUI()}
     }
-    func startWorker(_ secret:String?,overrideRequest:[String:Any]?=nil) {
+    func startWorker(_ secret:String?,overrideRequest:[String:Any]?=nil,incoming:CallPromptCapture?=nil) {
         guard !quitting else{return}
         // Reset at the new job boundary. A delayed `started` event from a job
         // already cancelled by the user must not clear that cancellation.
-        suppressAutomaticRefinementAfterStop=false
-        (workspaceOwner ?? self).stopSpeakerAudioPreview()
-        adoptTitleProvider(key:overrideRequest?["key"] as? String ?? secret)
-        if Credential.offline && previewRenderOnly,let fixture=startupWorkerFixture,let request=overrideRequest {fixture(request);return}
+        if let incoming {
+            guard let call=callLaunch,call.incoming===incoming,call.worker==nil,let overrideRequest else{return}
+            (workspaceOwner ?? self).stopSpeakerAudioPreview()
+            if Credential.offline {
+                guard previewRenderOnly,let fixture=startupHandoffFixture else{incoming.error="离线检查未配置录音接口";return}
+                call.sent(to:incoming.generation)
+                fixture(overrideRequest,incoming)
+                return
+            }
+        } else {
+            suppressAutomaticRefinementAfterStop=false
+            (workspaceOwner ?? self).stopSpeakerAudioPreview()
+            adoptTitleProvider(key:overrideRequest?["key"] as? String ?? secret)
+        }
+        if Credential.offline && previewRenderOnly,let fixture=startupWorkerFixture,let request=overrideRequest {
+            workerGeneration=UUID()
+            if let call=callLaunch,call.starting,call.awaitingStart,call.worker==nil {call.sent(to:workerGeneration)}
+            fixture(request);return
+        }
         guard !Credential.offline else{phase.phase = .failed;phase.error="离线入口禁止启动生产工作进程";updateUI();return}
         let proc=Process();let stdin=Pipe();let stdout=Pipe();proc.executableURL=URL(fileURLWithPath:RuntimeConfiguration.python);proc.arguments=["-u",root+"/gui_worker.py"]
         if Bundle.main.object(forInfoDictionaryKey:"CandidateRevision") as? String=="repair" {proc.arguments!.append("--candidate-repair")}
         if Bundle.main.object(forInfoDictionaryKey:"CandidateRevision") as? String=="nightly" {proc.arguments!.append("--candidate-nightly")}
         var env=RuntimeConfiguration.childEnvironment();for name in ["DASHSCOPE_API_KEY","ALIYUN_API_KEY","BAILIAN_API_KEY"] {env.removeValue(forKey:name)};env["PYTHONDONTWRITEBYTECODE"]="1";env["MEETING_GUI"]="1";proc.environment=env
         proc.standardInput=stdin;proc.standardOutput=stdout;proc.standardError=FileHandle.nullDevice
-        readLock.lock();workerGeneration=UUID();let generation=workerGeneration;pending=Data();readLock.unlock()
-        buffer=Data();workerExitReceived=false;workerEOFReceived=false
-        proc.terminationHandler={ [weak self] _ in DispatchQueue.main.async {
-            guard let self,self.workerGeneration==generation else{return}
-            self.workerExitReceived=true;self.completeWorkerIfDrained()
+        let generation=incoming?.generation ?? UUID()
+        if let incoming {
+            incoming.process=proc
+            incoming.input=stdin.fileHandleForWriting
+        } else {
+            readLock.lock();workerGeneration=generation;pending=Data();readLock.unlock()
+            buffer=Data();workerExitReceived=false;workerEOFReceived=false
+        }
+        proc.terminationHandler={ [weak self,weak incoming] _ in DispatchQueue.main.async {
+            guard let self else{return}
+            if self.workerGeneration==generation {self.workerExitReceived=true;self.completeWorkerIfDrained()}
+            else if let incoming {incoming.exitReceived=true;self.finishPendingCallExit(incoming)}
         }}
-        do {try proc.run();child=proc;let request:[String:Any]=(overrideRequest ?? secret.map{startRequest($0)}).map(carryingSourceMutes) ?? ["mode":"prepare","candidate_mode":true];let data=try JSONSerialization.data(withJSONObject:request);try stdin.fileHandleForWriting.write(contentsOf:data+Data([10]));workerInput=stdin.fileHandleForWriting
+        do {
+            let request:[String:Any]
+            if incoming != nil,let overrideRequest {request=overrideRequest}
+            else {request=(overrideRequest ?? secret.map{startRequest($0)}).map(carryingSourceMutes) ?? ["mode":"prepare","candidate_mode":true]}
+            let data=try JSONSerialization.data(withJSONObject:request)
+            if let call=callLaunch,call.awaitingStart,call.worker==nil,
+               (incoming != nil ? call.incoming===incoming : call.starting) {
+                guard canOpenCall(call) else{return}
+                call.sent(to:generation)
+            }
+            try proc.run()
+            if incoming==nil {child=proc;workerInput=stdin.fileHandleForWriting}
+            try stdin.fileHandleForWriting.write(contentsOf:data+Data([10]))
             DispatchQueue.global(qos:.userInitiated).async {[weak self] in
                 // One reader owns the pipe through EOF; termination cannot drop
                 // the last batch of events or release a new meeting prematurely.
@@ -887,6 +964,10 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
                     let data=stdout.fileHandleForReading.availableData
                     guard !data.isEmpty else{break}
                     guard let self else{return}
+                    if let incoming,incoming.hold(data,observe:{[weak self,weak incoming] in
+                        guard let self,let incoming else{return}
+                        self.inspectPendingCall(incoming)
+                    }) {continue}
                     self.readLock.lock()
                     guard self.workerGeneration==generation else{self.readLock.unlock();return}
                     let overflow=self.pending.count+data.count>4_000_000
@@ -896,10 +977,18 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
                     if overflow {DispatchQueue.main.async {[weak self] in guard let self,self.workerGeneration==generation else{return};self.phase.error="文字显示跟不上，已停止。请重新开始";self.end()}}
                     else if schedule {DispatchQueue.main.async {[weak self] in guard let self,self.workerGeneration==generation else{return};self.drain()}}
                 }
-                DispatchQueue.main.async {[weak self] in guard let self,self.workerGeneration==generation else{return};self.workerEOFReceived=true;self.drain()}
+                DispatchQueue.main.async {[weak self] in
+                    guard let self else{return}
+                    if self.workerGeneration==generation {self.workerEOFReceived=true;self.drain()}
+                    else if let incoming {incoming.eofReceived=true;self.finishPendingCallExit(incoming)}
+                }
             }
+        } catch {
+            try? stdin.fileHandleForWriting.close()
+            if proc.isRunning {proc.interrupt()}
+            if let incoming {incoming.error="未能启动新录音，请重试";return}
+            phase.phase = .failed;phase.error="无法启动，请重新开始";child=nil;workerInput=nil;updateUI()
         }
-        catch {phase.phase = .failed;phase.error="无法启动，请重新开始";child=nil;updateUI()}
     }
     func completeWorkerIfDrained() {
         guard workerExitReceived,workerEOFReceived else{return}
@@ -915,6 +1004,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         if preparingModels {phase.phase = .failed;phase.error="准备已中断，请重试"}
         preparingModels=false;modelsPrepared=false;speakerLoading=false
         if phase.phase != .failed && phase.phase != .ended {phase.phase = .stopped}
+        drivePendingCall()
         updateUI();finalizeSessionTitle();finishPendingNewMeetingIfReady()
         if let pending=pendingAutomaticTailRecovery {
             pendingAutomaticTailRecovery=nil
@@ -931,7 +1021,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         let base=recoveryBase()
         diagnostic.stringValue="采集已停止，正在补齐已保存录音"
         cacheReadJob.run(work:{
-            guard let item=try cachedMeetings(in:base).first(where:{$0.id==cacheID}) else{throw Failure(code:"automatic_tail_cache_missing")}
+            guard let item=try cachedMeeting(in:base,id:cacheID) else{throw Failure(code:"automatic_tail_cache_missing")}
             guard item.pendingBytes>0 else{return nil as (CachedMeeting,RecoveryPayload)?}
             return (item,try RecoveryPayload(item))
         }){[weak self] result in
@@ -1104,6 +1194,8 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
             updateSourceActivity();return
         }
         if type=="audio_source" {
+            noteCallAudio(event)
+            if event["state"] as? String=="receiving" {return}
             let id=event["source_id"] as? String ?? ""
             let state=event["state"] as? String ?? ""
             let coreID=event["core_source_id"] as? String ?? applicationAudioCoreID(id) ?? id
@@ -1200,7 +1292,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
             let visibleRows=spokenRows(id,segments[id] ?? event)
             for (key,row) in visibleRows where key != id {naming.register(segment:key,item:row)}
             if !deferPresentation,naming.registeredSpeakerCount != previousSpeakerCount {persistSessionNames()}
-            observeVoiceprint(event);observeSemanticName(event)
+            observeVoiceprint(event)
             if MeetingTranslationPolicy.eligible(event) {for (partID, part) in visibleRows {translationService.accept(segmentID:partID,item:part)}}
             markTranscriptParentDirty(id,preparedRows:visibleRows)
             for parent in neighbours where parent != id {markTranscriptParentDirty(parent)}
@@ -1209,12 +1301,18 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         } else if type=="meter" {
             phase.elapsed=max(phase.elapsed,event["elapsed_seconds"] as? Double ?? 0)
             if let text=(event["combined_estimated_yuan"] ?? event["estimated_yuan"]) as? String,let amount=Double(text),amount.isFinite,amount>=0 {phase.estimated=amount}
-        } else if type=="started" {let resuming=event["resume"] as? Bool==true,appending=event["append_capture"] as? Bool==true;pendingAutomaticTailRecovery=nil;if resuming {cancelSpeakerRefinementForResume()} else if !appending {detachSavedCoarseRefinement()};if resuming || appending {invalidateMeetingArchivePreparationOnResume()};speakerRefinementNeedsRetry=false;resetVoiceprintRecommendations(session:event["session"] as? String);if !resuming && !appending {absoluteTime=nil};if let clock=MeetingAbsoluteTime(event["absolute_clock"]) {absoluteTime=clock};sourceActivity=SourceActivity();latestAudioLevels=[:];latestAudioLevelAt=0;observedAppSources=[:];sourceCaptureGapLabels=[];unavailableAppSourceIDs=[];echoStatusLabel="";asrNetworkStates=[:];sessionLocalOnly=event["mode"] as? String=="local_only";activeSession=event["session"] as? String;currentCacheID=event["cache_id"] as? String;speakerRefinementLifecycle.begin(session:activeSession);cachedTranscriptionComplete=false;if phase.phase != .stopping {phase.phase = event["capture"] as? Bool==false && !(Credential.offline && event["mock"] as? Bool==true) ? .stopping:(event["audio_frames_received"] as? Bool==false ? .connecting:.recording)};if meetingTitle=="新会议" {meetingTitle=MeetingLibraryInfo.defaultTitle(Date())};beginMeetingContext();if !previewRenderOnly {reloadLibrary()}}
+        } else if type=="started" {let resuming=event["resume"] as? Bool==true,appending=event["append_capture"] as? Bool==true;pendingAutomaticTailRecovery=nil;if resuming {cancelSpeakerRefinementForResume()} else if !appending {detachSavedCoarseRefinement()};if resuming || appending {invalidateMeetingArchivePreparationOnResume()};speakerRefinementNeedsRetry=false;resetVoiceprintRecommendations(session:event["session"] as? String);if !resuming && !appending {absoluteTime=nil};if let clock=MeetingAbsoluteTime(event["absolute_clock"]) {absoluteTime=clock};sourceActivity=SourceActivity();latestAudioLevels=[:];latestAudioLevelAt=0;observedAppSources=[:];sourceCaptureGapLabels=[];unavailableAppSourceIDs=[];echoStatusLabel="";asrNetworkStates=[:];sessionLocalOnly=event["mode"] as? String=="local_only";activeSession=event["session"] as? String;currentCacheID=event["cache_id"] as? String;speakerRefinementLifecycle.begin(session:activeSession);cachedTranscriptionComplete=false;if phase.phase != .stopping {phase.phase = event["capture"] as? Bool==false && !(Credential.offline && event["mock"] as? Bool==true) ? .stopping:(event["audio_frames_received"] as? Bool==false ? .connecting:.recording)};if meetingTitle=="新会议" {meetingTitle=MeetingLibraryInfo.defaultTitle(Date())};bindCallRecordingIfStarted();beginMeetingContext();if !previewRenderOnly {reloadLibrary()}}
         else if type=="capture_stopped" {
+            if event["capture_released"] as? Bool==true,let session=activeSession,
+               event["session"] as? String==session,event["capture_gate"] as? String=="closed",
+               event["capture"] as? Bool==false {
+                callReleasedGeneration=workerGeneration
+            }
             phase.phase = .stopping;phase.elapsed=max(phase.elapsed,event["recording_elapsed_seconds"] as? Double ?? 0)
             let reason=event["reason"] as? String ?? "unknown"
             let expected=["user_stop","user_finish","local_duration_limit","cloud_duration_limit","trial_time_limit","audio_budget_limit"].contains(reason)
             diagnostic.stringValue=expected ? "录音已停止，正在完成转写":friendly(reason)+"；正在处理已录内容"
+            drivePendingCall()
         }
         else if type=="processing_started" {processingAudio=true;phase.phase = .stopping;diagnostic.stringValue="正在完成转写"}
         else if type=="stopped" {let recoverySucceeded=resumeBusy && !suppressAutomaticRefinementAfterStop;resumeBusy=false;processingAudio=false;cachedTranscriptionComplete=event["transcription_complete"] as? Bool ?? false;phase.elapsed=max(phase.elapsed,event["recording_elapsed_seconds"] as? Double ?? 0);var changedTranscriptParents=Set<String>()
@@ -1958,7 +2056,7 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
 
     @objc func showFullTranscript(){showWholeTranscript=true;renderText();diagnostic.stringValue="已显示全部 \(sequence.count) 段原文"}
     @objc func showRecentTranscript(){showWholeTranscript=false;renderText();output?.scrollToEndOfDocument(nil);latest?.isHidden=true;diagnostic.stringValue="已定位到最近记录；完整原文仍保留"}
-    @objc func nameSegment(){guard recoveredArchiveText==nil,let id=selectedSegment() else{return};beginInlineName(id)}
+    @objc func nameSegment(){guard recoveredArchiveText==nil,let id=selectedSegment(),let item=namingItem(id) else{return};naming.register(segment:id,item:item);showSpeakerConfirmation(id,wholeSpeaker:naming.key(segment:id) != nil,fromLine:true)}
     func selectedSegment()->String? {incrementalTranscript.turnID(atCharacter:output.selectedRange().location)}
     @objc func confirmCandidate() {
         guard identityCandidatesEnabled,let id=selectedSegment(),let candidate=candidateBySegment[id],let name=people[candidate.0] else {
@@ -2280,13 +2378,14 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         let historyNotesSaved = historyReader?.notesController?.flushForClosing() ?? true
         guard notesSaved && historyNotesSaved else { return .terminateCancel }
         quitting=true;recordingAttention.cancel()
+        closePendingCallOnQuit()
         if let agentController {terminationJobsPending+=1;agentController.shutdown { [weak self] in guard let self else{return};self.terminationJobsPending-=1;self.completeApplicationTerminationIfReady()}}
         newRecordingPending=false;newMeetingRequested=false
         pendingAutomaticTailRecovery=nil;credentialReadJob.cancel();budgetReadJob.cancel()
         timer?.invalidate();audioLevelTimer?.invalidate()
         invalidateAutoTitle();for task in finalTitleTasks.values {task.cancel()};finalTitleTasks.removeAll();owedTitleTask?.cancel();owedTitleTask=nil
         titleProvider=nil;titleTextAllowed=false
-        var jobs=Array(savedCoarseJobs.values)+[speakerRefinementJob,savedVoiceRecognitionJob]
+        var jobs=Array(savedCoarseJobs.values)+[speakerRefinementJob,savedVoiceRecognitionJob,deferredVoice.job]
         if let historyReader {jobs.append(historyReader.speakerRefinementJob);jobs.append(historyReader.savedVoiceRecognitionJob)}
         var seen=Set<ObjectIdentifier>()
         for job in jobs where seen.insert(ObjectIdentifier(job)).inserted {

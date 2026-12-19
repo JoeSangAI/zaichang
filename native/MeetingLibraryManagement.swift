@@ -24,7 +24,7 @@ struct MeetingLibraryFiles {
             var audio=false,text=false
             for file in files {
                 let name=file.lastPathComponent
-                let audioName=name.range(of:"^(mic(?:-raw)?|reference|remote(?:-g[1-9][0-9]{0,2})?|app-[a-f0-9]{16}(?:-g[1-9][0-9]{0,2})?)-[0-9]{6}\\.pcm$",options:.regularExpression) != nil
+                let audioName=name.range(of:"^(mic(?:-raw)?|reference|remote(?:-g[1-9][0-9]{0,2})?|app-[a-f0-9]{16}(?:-g[1-9][0-9]{0,2})?)"+MeetingAudioChunkFile.suffixPattern,options:.regularExpression) != nil
                 let textName=name=="archived-transcript.txt" || (name.hasSuffix("-transcript.jsonl") && isTranscriptAudioTrack(String(name.dropLast("-transcript.jsonl".count))))
                 guard audioName || textName else{continue}
                 let v=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]);guard v.isRegularFile==true,v.isSymbolicLink != true,file.standardizedFileURL.path==file.resolvingSymlinksInPath().standardizedFileURL.path else{throw Failure(code:"library_file_invalid")}

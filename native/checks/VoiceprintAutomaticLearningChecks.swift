@@ -178,9 +178,24 @@ func voiceprintGroupCentroidChecks()throws->[String] {
     try check(matcher(archive([a,close]),rows(4)).suggestion(key)==nil,"close_second_person_withholds_group_name")
     let disabled=person("禁用甲",["m1","m2"],unit([(0,1)]),enabled:false)
     try check(matcher(archive([disabled,b]),rows(4)).suggestion(key)==nil,"disabled_best_person_is_not_named_and_does_not_promote_another")
-    // A span far from the group's centre stays unnamed; the rest are named.
+    // One odd span does not take the name from the whole voice.
     let outlier=matcher(archive([a,b]),rows(4,extra:[unit([(5,1)])])).suggestion(key)
-    try check(outlier?.personID==a.id && outlier?.groupConsistent==false && outlier?.recognizedSupport?.map(\.id).sorted()==["g-0","g-1","g-2","g-3"],"outlier_span_is_left_unnamed_by_group_centroid")
+    try check(outlier?.personID==a.id && outlier?.groupConsistent==true && outlier?.support.map(\.id).sorted()==["g-0","g-1","g-2","g-3"],"one_odd_span_does_not_unname_the_voice")
+    // Two odd spans that sound alike may be a second person: only the rest are named.
+    let second=matcher(archive([a,b]),rows(6,extra:[unit([(5,1)]),unit([(5,1),(6,0.2)])])).suggestion(key)
+    try check(second?.personID==a.id && second?.groupConsistent==false && second?.recognizedSupport?.count==6,"a_possible_second_speaker_keeps_per_line_names")
+    // Keeping a shown name: weaker evidence for the same person holds it, a
+    // closer other person or a person gone from the library does not.
+    func verdict(_ people:[VoiceprintPerson],_ evidence:[SavedVoiceRecognitionEvidence],_ shown:VoiceprintPerson)->VoiceprintVerdict {
+        matcher(archive(people),evidence).verdict(key,manualNames:[:],shown:SessionAutoName(key:key,personID:shown.id,name:shown.name,archiveRevision:1,support:[]))
+    }
+    let weak=(0..<4).map{i in unit([(0,0.40),(40,0.40),(20+i,0.82)])}
+    let faint=weak.enumerated().map{i,v in SavedVoiceRecognitionEvidence(id:"w-\(i)",revision:1,key:key,sample:VoiceprintSample(session:key.session,source:"mic",epoch:"q",start:Double(i*5),end:Double(i*5+2),vector:v))}
+    try check(matcher(archive([a,b]),faint).suggestion(key)?.groupConsistent != true && verdict([a,b],faint,a).candidate?.personID==a.id,"weaker_evidence_keeps_a_shown_name")
+    let nearer=person("更像丙",["m1","m3"],unit([(0,0.6),(40,0.8)]))
+    try check(verdict([a,nearer],faint,a).candidate?.personID != a.id && !verdict([a,nearer],faint,a).undecided,"someone_closer_ends_a_shown_name")
+    try check(verdict([b],faint,a).candidate==nil && !verdict([b],faint,a).undecided,"a_person_gone_from_the_library_loses_the_name")
+    try check(verdict([a,b],Array(faint.prefix(2)),a).undecided,"two_spans_cannot_overturn_a_name")
     // A clear voice of another person still withholds the group.
     let conflict=matcher(archive([a,b]),rows(4,extra:[unit([(1,1)])])).suggestion(key)
     try check(conflict==nil,"clear_other_person_span_withholds_group_centroid_name")
@@ -241,7 +256,52 @@ func voiceprintGroupFrozenReplay(archiveURL:URL,featureDirectory:URL)throws->[St
         }
         out[name]=["rows":rows.count,"strict":strict,"group":group]
     }
+    out["live"]=voiceprintVerdictReplay(archive:archive,rows:groups["B"] ?? [])
     return out
+}
+// Each saved voice, line by line as a meeting would bring it, through the one
+// verdict. The second pass takes the recognised person out of the library:
+// whoever is named then is a stranger wearing a name.
+private func voiceprintVerdictReplay(archive:VoiceprintArchive,rows:[SavedVoiceRecognitionEvidence])->[String:Any] {
+    struct Run {var ever=Set<String>();var end:String?;var lost=0;var switched=0;var after:String?}
+    func run(_ matcher:VoiceprintMatcher,_ key:SessionSpeakerKey,_ lines:[SavedVoiceRecognitionEvidence])->Run {
+        var result=Run(),window:[SavedVoiceRecognitionEvidence]=[],shown:SessionAutoName?
+        func judge(_ lines:[SavedVoiceRecognitionEvidence])->VoiceprintVerdict {
+            var m=matcher;m.reset(session:key.session);m.importSavedEvidence(lines);return m.verdict(key,manualNames:[:],shown:shown)
+        }
+        for line in lines {
+            if window.contains(where:{$0.sample.start<line.sample.end && $0.sample.end>line.sample.start}) {continue}
+            window=Array((window+[line]).suffix(8))
+            let verdict=judge(window);if verdict.undecided {continue}
+            let now=verdict.conflict ? nil:verdict.candidate.flatMap{$0.groupConsistent ? $0:nil}
+            if let before=shown {if now==nil {result.lost+=1}else if now?.personID != before.personID {result.switched+=1}}
+            shown=now.map{SessionAutoName(key:key,personID:$0.personID,name:$0.name,archiveRevision:$0.archiveRevision,support:[])}
+            if let now {result.ever.insert(now.personID)}
+        }
+        result.end=shown?.personID
+        let picked=lines.count<=24 ? lines:(0..<24).map{lines[Int((Double($0*(lines.count-1))/23).rounded())]}
+        let last=judge(picked)
+        result.after=last.conflict ? nil:last.undecided ? result.end:last.candidate.flatMap{$0.groupConsistent ? $0.personID:nil}
+        return result
+    }
+    var voices:[[String:Any]]=[],strangers:[[String:Any]]=[]
+    let full=VoiceprintMatcher(archive:archive),byKey=Dictionary(grouping:rows,by:\.key)
+    for (key,unsorted) in byKey.sorted(by:{($0.key.session,$0.key.source,$0.key.epoch,$0.key.identity)<($1.key.session,$1.key.source,$1.key.epoch,$1.key.identity)}) where unsorted.count>=3 {
+        let lines=unsorted.sorted{$0.sample.end<$1.sample.end},result=run(full,key,lines)
+        voices.append(["ever":result.ever.count,"end":result.end != nil,"after":result.after != nil,"lost":result.lost,"switched":result.switched])
+        let who=result.ever.union([result.after].compactMap{$0});guard !who.isEmpty else{continue}
+        var without=archive;without.people.removeAll{who.contains($0.id)}
+        if let ledger=archive.learning {
+            without.learning=VoiceprintLearningLedger(baseline:ledger.baseline.filter{!who.contains($0.id)},contributions:ledger.contributions.filter{!who.contains($0.personID)},
+                revokedConfirmationIDs:ledger.revokedConfirmationIDs,enabledOverrides:ledger.enabledOverrides.filter{!who.contains($0.key)})
+        }
+        let stranger=run(VoiceprintMatcher(archive:without),key,lines)
+        strangers.append(["ever":stranger.ever.count,"end":stranger.end != nil,"after":stranger.after != nil])
+    }
+    func total(_ list:[[String:Any]],_ field:String)->Int {list.reduce(0){$0+(($1[field] as? Bool).map{$0 ? 1:0} ?? ($1[field] as? Int) ?? 0)}}
+    return ["voices":voices.count,"named_live":voices.filter{($0["ever"] as! Int)>0}.count,"named_at_end":total(voices,"end"),"named_after":total(voices,"after"),
+        "names_lost":total(voices,"lost"),"voices_losing_a_name":voices.filter{($0["lost"] as! Int)>0}.count,"switched":total(voices,"switched"),
+        "stranger_trials":strangers.count,"stranger_named_live":strangers.filter{($0["ever"] as! Int)>0}.count,"stranger_named_at_end":total(strangers,"end"),"stranger_named_after":total(strangers,"after")]
 }
 
 // MARK: synthetic archive of realistic shape (generated vectors only)

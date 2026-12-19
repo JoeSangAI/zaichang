@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
@@ -322,13 +323,16 @@ class ClaudeAcpRuntime:
         turn = str(uuid.uuid4())
         self.turns[thread_id] = {"id": turn, "text": "", "writable": execution_directory,
                                  "full_access": bool(full_access) and self.lanes[thread_id] != "listener",
-                                 "sent": False, "cancelled": False}
+                                 "sent": False, "cancelled": False,
+                                 # Timing only: how long Claude Code's tool calls took, never what they were.
+                                 "tool_started": {}, "tool_seconds": 0.0, "tool_calls": 0}
         self._emit(thread_id, "turn/started", turn={"id": turn, "status": "inProgress"})
         self._later(self._prompt(thread_id, turn, text))
         return {"turn": {"id": turn, "status": "inProgress"}}
 
     async def _prompt(self, thread, turn, text):
         status, error = "completed", None
+        timing = None
         try:
             if self.turns[thread]["cancelled"]:
                 status = "interrupted"
@@ -347,8 +351,10 @@ class ClaudeAcpRuntime:
             error = exc.code
         finally:
             if (self.turns.get(thread) or {}).get("id") == turn:
-                self.turns.pop(thread, None)
-        self._emit(thread, "turn/completed", turn={"id": turn, "status": "failed" if error else status, "error": error})
+                ended = self.turns.pop(thread, None)
+                timing = {"tool_calls": ended["tool_calls"], "tool_seconds": round(ended["tool_seconds"], 2)}
+        self._emit(thread, "turn/completed", turn={"id": turn, "status": "failed" if error else status, "error": error},
+                   **({"timing": timing} if timing else {}))
 
     async def interrupt(self, thread_id: str, turn_id: str):
         turn = self.turns.get(thread_id)
@@ -386,10 +392,16 @@ class ClaudeAcpRuntime:
             self._emit(thread, "item/agentMessage/delta", turnId=turn["id"], delta=delta)
         elif kind == "agent_thought_chunk":
             self._emit(thread, "item/reasoning/delta", turnId=turn["id"])  # progress, never its content
+        elif kind == "tool_call_update" and update.get("status") in ("completed", "failed"):
+            began = turn["tool_started"].pop(update.get("toolCallId"), None)
+            if began is not None:
+                turn["tool_seconds"] += time.monotonic() - began
+                turn["tool_calls"] += 1
         elif kind == "tool_call":
             name = tool_name(update)
             if update.get("toolCallId"):
                 self.tool_names[update["toolCallId"]] = name
+                turn["tool_started"].setdefault(update["toolCallId"], time.monotonic())
             if name.startswith(f"mcp__{SERVER}__"):
                 return  # the assistant's own tools report themselves (`_call`)
             item = {"Bash": "commandExecution", "WebSearch": "webSearch", "WebFetch": "webSearch"}.get(

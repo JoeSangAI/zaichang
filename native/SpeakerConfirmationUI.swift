@@ -9,25 +9,22 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
     weak var owner:Delegate?
     let popover=NSPopover()
     let field=NSTextField(string:"")
-    let scope=NSButton(checkboxWithTitle:"",target:nil,action:nil)
-    let learn=NSButton(checkboxWithTitle:"记住这个声音",target:nil,action:nil)
-    private let environmentField=NSTextField(string:"")
     let status=NSTextField(wrappingLabelWithString:"")
     let confirm=NSButton(title:"确认",target:nil,action:nil)
     let candidates=NSStackView()
+    // Whether naming one line also teaches the voice. The standing choice lives in 声音记忆.
+    var learnsVoice=false
     private var service:SharedPersonIdentityService?
     private var searchWork:DispatchWorkItem?
     private var selectedPerson:SharedPersonReference?
     private var segmentIDs:[String]=[]
     private var groupIDs:[String]=[]
-    private var groupScopeAllowed=false
-    private var learningAllowed=true
-    private var learningExplanation=""
-    private var fingerprint:[String:String]=[:]
     private var session=""
     private var draftKey=""
     private var committed=false
     private var cancelDraft=false
+    // Typed text with no input method still composing: the only text worth keeping as a draft.
+    private var settledText:String?
     private var candidateValues:[SharedPersonCandidate]=[]
     private var readingPosition:Delegate.TranscriptReadingPosition?
     private var readingRevision=0
@@ -37,7 +34,8 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
     private var openedCache:String?
     private var quickCandidate:VoiceprintRecommendation?
     private var quickKey:SessionSpeakerKey?
-    private var quickEditing=false
+    // The same guess while the box is narrowed to one line.
+    private var setAside:VoiceprintRecommendation?
     private var quickSaveInFlight=false
     // Set when the editor opened from a speaker's name: the name covers that
     // whole person, past and future turns, rather than one sentence.
@@ -50,29 +48,28 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
     // The voice behind the line, kept while the box is narrowed to the line.
     private var wholeKey:SessionSpeakerKey?
     private let scopeSwitch=NSSegmentedControl()
-    private let voiceChips=NSStackView()
+    private let people=NSStackView()
+    private let asks=NSTextField(labelWithString:"听起来是这个人，对吗？")
+    private var meetingNames:[String]=[]
+    // What the field held before anyone typed.
+    private var openedText=""
     private var voiceSpellings:[(spelling:String,name:String)]=[]
     private var openedViewportY:CGFloat=0
-    private let listen=NSButton(title:"试听",target:nil,action:nil)
-    private let changeName=NSButton(title:"更正姓名…",target:nil,action:nil)
-    private let reject=NSButton(title:"不是",target:nil,action:nil)
+    private let listen=NSButton(title:"",target:nil,action:nil)
     private let previewJob=CacheReadJob()
-    // The whole-speaker box plays this voice's longest final sentence.
+    // The line the box quotes is the line it plays.
     private var previewID=""
     private var previewPlayer:AVAudioPlayer?
     private var previewRevision=0
     init(owner:Delegate) {self.owner=owner;super.init()}
-    private func stamp(_ item:[String:Any])->String {
-        let key=SessionSpeakerKey.from(item)
-        let revision=String(item["revision"] as? Int ?? -1)
-        let body=item["text"] as? String ?? ""
-        let identity=key.map{[$0.session,$0.source,$0.epoch,$0.identity].joined(separator:"|")} ?? "unknown"
-        return [revision,body,identity].joined(separator:"|")
-    }
+    // The guess is being replaced by something the user typed.
+    private var quickEditing:Bool {quickCandidate.map{$0.name != field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)} ?? false}
     func present(segment:String,anchor:NSView?=nil,showPopover:Bool=true,wholeSpeaker:Bool=false,fromLine:Bool=false) {
         guard let owner,let item=owner.namingItem(segment),let current=owner.activeSession else{return}
         self.fromLine=fromLine && wholeSpeaker
-        session=current;openedCache=owner.currentCacheID;draftKey=current+"|"+segment;openedSegment=segment
+        session=current;openedCache=owner.currentCacheID;openedSegment=segment
+        // A draft belongs to the voice: its longest line, which the avatar opens with, keeps changing.
+        draftKey=current+"|"+(wholeSpeaker && !fromLine ? owner.naming.key(segment:segment).map{[$0.source,$0.epoch,$0.identity].joined(separator:"|")} ?? segment:segment)
         readingPosition=owner.captureTranscriptReadingPosition()
         readingRevision=owner.transcriptReadingRestoreRevision;documentGeneration=owner.meetingDocumentGeneration;openedSelection=owner.output.selectedRange();openedViewportY=owner.scroll?.contentView.bounds.origin.y ?? 0
         let turn=owner.readingTurns().first{$0.id==segment || $0.parts.contains{$0.0==segment}}
@@ -82,233 +79,188 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
         if let key=owner.naming.key(segment:segment) {
             groupIDs=owner.naming.segmentIDs(for:key).filter{owner.namingItem($0) != nil}
         }
-        for id in Set(segmentIDs+groupIDs) {if let value=owner.namingItem(id){fingerprint[id]=stamp(value);openedNames[id]=owner.naming.name(segment:id) ?? ""}}
+        for id in Set(segmentIDs+groupIDs) {if owner.namingItem(id) != nil {openedNames[id]=owner.naming.name(segment:id) ?? ""}}
         if let key=owner.naming.key(segment:segment),let candidate=owner.voiceprintRecommendation(for:key) {
             quickCandidate=candidate;quickKey=key
         }
         selectedPerson=owner.naming.personReference(segment:segment)
-        field.stringValue=owner.confirmationDrafts[draftKey] ?? owner.naming.displayName(segment:segment)?.editableValue ?? ""
-        if let candidate=quickCandidate {field.stringValue=candidate.name}
+        let guess=quickCandidate?.name ?? owner.naming.displayName(segment:segment)?.editableValue ?? ""
+        field.stringValue=owner.confirmationDrafts[draftKey] ?? guess;openedText=guess
         if field.stringValue != selectedPerson?.name {selectedPerson=nil}
-        let distinct=Set(groupIDs.compactMap{owner.naming.name(segment:$0)})
-        groupScopeAllowed = distinct.count<=1
-        // Sentences already named differently keep the careful per-sentence path.
-        if wholeSpeaker,quickCandidate==nil,groupScopeAllowed,!groupIDs.isEmpty {speakerKey=owner.naming.key(segment:segment)}
+        // Lines already given to someone else keep their names when the voice is named.
+        if wholeSpeaker,quickCandidate==nil,!groupIDs.isEmpty {speakerKey=owner.naming.key(segment:segment)}
+        // One box for every way in: hear the line, say who it is. The field starts
+        // with the best guess or the current name. Enter, 确认 or a name below saves.
         let root=MeetingDocumentView();root.translatesAutoresizingMaskIntoConstraints=false
-        let speakerTitle=speakerKey.map{owner.naming.displayName(speaker:$0)?.value ?? owner.naming.displayLabel(speaker:$0)+" 是谁？"}
-        let title=NSTextField(labelWithString:quickCandidate.map{$0.name+"？"} ?? speakerTitle ?? "这段是谁说的？");title.font = .systemFont(ofSize:quickCandidate==nil ? 14:18,weight:.semibold)
-        title.lineBreakMode = .byTruncatingTail;title.setContentCompressionResistancePriority(.defaultLow,for:.horizontal);title.widthAnchor.constraint(lessThanOrEqualToConstant:292).isActive=true
-        field.placeholderString="输入姓名，或选择已有的人";field.delegate=self;field.setAccessibilityLabel("发言人姓名")
-        field.target=self;field.action=#selector(commit)
-        field.translatesAutoresizingMaskIntoConstraints=false;field.widthAnchor.constraint(equalToConstant:292).isActive=true
-        candidates.orientation = .vertical;candidates.alignment = .leading;candidates.spacing=4
-        scope.title="同时修改本场同组的 \(groupIDs.count) 段";scope.state = .off
-        scope.isHidden=groupIDs.count<=segmentIDs.count || groupIDs.isEmpty
-        scope.isEnabled=groupScopeAllowed
-        if !groupScopeAllowed {scope.title="同组姓名不一致，请详细复核";scope.toolTip="这组已有不同人工姓名，请从详细复核逐段核对。"}
-        let continuousLearningEnabled=VoiceprintLearningPolicy().isEnabled
-        let evidenceEligible = segmentIDs.allSatisfy { id in
+        asks.font = .systemFont(ofSize:12);asks.textColor=MeetingVisualStyle.muted
+        field.delegate=self;field.setAccessibilityLabel("发言人姓名")
+        // An NSTextField made with init(string:) also sends its action when editing
+        // ends, so merely clicking elsewhere saved whatever was in the box, half-typed
+        // pinyin included, over the name already there.
+        field.target=nil;field.action=nil;field.cell?.sendsActionOnEndEditing=false
+        field.translatesAutoresizingMaskIntoConstraints=false
+        confirm.target=self;confirm.action=#selector(commit);confirm.bezelStyle = .rounded;confirm.setContentCompressionResistancePriority(.required,for:.horizontal)
+        field.setContentHuggingPriority(.defaultLow,for:.horizontal)
+        let entry=NSStackView(views:[field,confirm]);entry.spacing=8;entry.widthAnchor.constraint(equalToConstant:292).isActive=true
+        candidates.orientation = .vertical;candidates.alignment = .leading;candidates.spacing=4;candidates.isHidden=true
+        people.orientation = .horizontal;people.spacing=6;people.widthAnchor.constraint(lessThanOrEqualToConstant:292).isActive=true
+        status.font = .systemFont(ofSize:12);status.textColor = .secondaryLabelColor;status.isHidden=true
+        status.translatesAutoresizingMaskIntoConstraints=false;status.widthAnchor.constraint(equalToConstant:292).isActive=true
+        learnsVoice=VoiceprintLearningPolicy().isEnabled && segmentIDs.allSatisfy { id in
             guard let item=owner.namingItem(id) else{return false}
             let speaker=item["speaker"] as? [String:Any] ?? [:]
             return speaker["basis"] as? String != "multiple" && speaker["reason"] as? String != "overlap"
         }
-        learningAllowed=evidenceEligible && continuousLearningEnabled
-        if owner.isHistoryReader {
-            learningAllowed = continuousLearningEnabled && !owner.voiceprintManagementOwner.recordingBusy && historySelectionEligible(segmentIDs)
-            scope.target=self;scope.action=#selector(historyScopeChanged)
-            learn.title="学习已保存声音，用于以后识别"
+        limitHistoryLearning()
+        // The line: the one clicked, the one the guess rests on, or this voice's longest.
+        func longest(_ ids:[String])->String? {
+            ids.compactMap{id in owner.namingItem(id).map{(id,$0)}}.filter{$0.1["final"] as? Bool==true}
+                .max{let a=($0.1["end"] as? Double ?? 0)-($0.1["start"] as? Double ?? 0),b=($1.1["end"] as? Double ?? 0)-($1.1["start"] as? Double ?? 0);return a<b}?.0
         }
-        learn.isEnabled=learningAllowed
-        learn.state=learningAllowed ? .on:.off
-        learn.toolTip="仅本次确认片段，本机处理不上传；自动记录可用设备和来源，环境备注不证明身份。撤销姓名会撤回对应声音参考。"
-        status.font = .systemFont(ofSize:12);status.textColor = .secondaryLabelColor
-        learningExplanation=learningAllowed ? "":!continuousLearningEnabled ? "持续学习已关闭，请在“声音记忆”中开启；姓名仍可保存。":owner.isHistoryReader ? historyUnavailableReason():"这段包含不同声音，不用于学习。"
-        if !learningAllowed {learn.toolTip=learningExplanation+"姓名仍可保存。"}
-        status.stringValue=learningAllowed ? "仅修改当前这段，确认后保存在本机。":learningExplanation
-        let more=NSButton(title:"详细复核…",target:self,action:#selector(openDetails));more.bezelStyle = .inline
-        let undo=NSButton(title:"撤销上次",target:self,action:#selector(undo));undo.bezelStyle = .inline;undo.isEnabled=owner.naming.canUndo
-        let buttons=NSStackView(views:[more,undo,confirm]);buttons.spacing=12;buttons.orientation = .horizontal
-        confirm.target=self;confirm.action=#selector(commit);confirm.bezelStyle = .rounded
-        let fields:[NSView]
-        if let key=quickKey,quickCandidate != nil {
-            let count=owner.readingTurns().filter{turn in turn.parts.contains{owner.naming.key(segment:$0.0)==key}}.count
-            let hint=NSTextField(wrappingLabelWithString:"本场「"+owner.naming.displayLabel(speaker:key)+"」的 \(count) 轮发言");hint.font = .systemFont(ofSize:12);hint.textColor = .secondaryLabelColor
-            field.isHidden=true;scope.isHidden=true;learn.isHidden=true;learn.state = .off
-            // A prefilled hidden text field must not submit its target/action
-            // when AppKit transfers focus during the popover's layout change.
-            field.target=nil;field.action=nil
-            environmentField.isHidden=true;candidates.isHidden=true
-            status.stringValue="";status.isHidden=true
-            listen.target=self;listen.action=#selector(listenQuickVoice);listen.bezelStyle = .inline;listen.controlSize = .small;listen.image=NSImage(systemSymbolName:"play.fill",accessibilityDescription:nil);listen.imagePosition = .imageLeading;listen.toolTip="播放一小段匹配到的声音";listen.isEnabled = !owner.voiceprintManagementOwner.audioPreviewBlocked
-            changeName.target=self;changeName.action=#selector(editQuickName);changeName.bezelStyle = .inline;changeName.controlSize = .small
-            reject.target=self;reject.action=#selector(rejectQuickVoice);reject.bezelStyle = .inline
-            more.title="详细查看…";undo.isHidden=true
-            let accessories=NSStackView(views:[listen,changeName,more]);accessories.spacing=12
-            let spacer=NSView();spacer.setContentHuggingPriority(.defaultLow,for:.horizontal)
-            let actions=NSStackView(views:[reject,spacer,confirm]);actions.spacing=12
-            fields=[title,hint,field,status,accessories,actions]
-            for row in [hint,accessories,actions] {row.translatesAutoresizingMaskIntoConstraints=false;row.widthAnchor.constraint(equalToConstant:292).isActive=true}
-        }else {
-            // Show the line being asked about, and offer this meeting's confirmed names as one-click choices.
-            var context:[NSView]=[]
-            let spoken=(turn?.parts.compactMap{$0.1["text"] as? String}.joined() ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
-            if !spoken.isEmpty {
-                let line=NSTextField(wrappingLabelWithString:"“"+spoken+"”");line.font = .systemFont(ofSize:13);line.textColor=MeetingVisualStyle.ink;line.maximumNumberOfLines=3;line.lineBreakMode = .byWordWrapping;line.cell?.truncatesLastVisibleLine=true
-                line.preferredMaxLayoutWidth=268
-                let block=NSView();block.wantsLayer=true;block.layer?.cornerRadius=10;block.layer?.backgroundColor=MeetingVisualStyle.quietFill.cgColor
-                block.translatesAutoresizingMaskIntoConstraints=false;line.translatesAutoresizingMaskIntoConstraints=false;block.addSubview(line)
-                NSLayoutConstraint.activate([line.leadingAnchor.constraint(equalTo:block.leadingAnchor,constant:12),line.trailingAnchor.constraint(equalTo:block.trailingAnchor,constant:-12),
-                                             line.topAnchor.constraint(equalTo:block.topAnchor,constant:8),line.bottomAnchor.constraint(equalTo:block.bottomAnchor,constant:-8),block.widthAnchor.constraint(equalToConstant:292)])
-                context.append(block)
-            }
-            var counts:[String:Int]=[:]
-            for reading in owner.readingTurns() {if let name=reading.parts.first.flatMap({owner.naming.name(segment:$0.0)}) {counts[name,default:0]+=1}}
-            let own=speakerKey.flatMap{owner.naming.displayName(speaker:$0)?.value}
-            let names=counts.filter{$0.key != own}.sorted{$0.value != $1.value ? $0.value>$1.value:$0.key<$1.key}.prefix(4).map(\.key)
-            if !names.isEmpty {
-                let chips=NSStackView();chips.orientation = .horizontal;chips.spacing=6
-                for name in names {
-                    let chip=NSButton(title:name,target:self,action:#selector(pickMeetingName(_:)));chip.bezelStyle = .rounded;chip.controlSize = .small
-                    chip.setAccessibilityLabel("选择本场的 "+name);chips.addArrangedSubview(chip)
-                }
-                context.append(chips)
-            }
-            voiceChips.orientation = .horizontal;voiceChips.spacing=6;voiceChips.isHidden=true
-            let personBox=speakerKey != nil
-            if speakerKey != nil {
-                // One small box: hear a line, type or pick a name, Enter. From the
-                // avatar row the name covers this voice for the whole meeting and
-                // picking someone merges. From a line in the transcript the box is
-                // about that line: it quotes and plays it, and a person already
-                // named here keeps their name unless "本场全部" is chosen, because
-                // the voice model sometimes puts a second person into a named voice.
-                scope.isHidden=true;learn.isHidden=true;status.isHidden=true;buttons.isHidden=true
-                more.title="更多…"
-                func longest(_ ids:[String])->String? {
-                    ids.compactMap{id in owner.namingItem(id).map{(id,$0)}}.filter{$0.1["final"] as? Bool==true}
-                        .max{let a=($0.1["end"] as? Double ?? 0)-($0.1["start"] as? Double ?? 0),b=($1.1["end"] as? Double ?? 0)-($1.1["start"] as? Double ?? 0);return a<b}?.0
-                }
-                previewID=(fromLine ? longest(segmentIDs):nil) ?? longest(groupIDs) ?? segment
-                if fromLine {
-                    let turns=owner.readingTurns().filter{turn in turn.parts.contains{owner.naming.key(segment:$0.0)==speakerKey}}.count
-                    scopeSwitch.segmentCount=2;scopeSwitch.setLabel("只改这一段",forSegment:0);scopeSwitch.setLabel("本场全部 \(turns) 轮",forSegment:1)
-                    scopeSwitch.trackingMode = .selectOne;scopeSwitch.controlSize = .small;scopeSwitch.target=self;scopeSwitch.action=#selector(scopeChanged)
-                    scopeSwitch.setAccessibilityLabel("修改范围")
-                    context.insert(scopeSwitch,at:spoken.isEmpty ? 0:1)
-                    wholeKey=speakerKey
-                    if owner.naming.name(speaker:speakerKey!) != nil {speakerKey=nil}
-                    scopeSwitch.selectedSegment=speakerKey==nil ? 0:1
-                }
-                if !fromLine,!spoken.isEmpty,let quote=context.first,let item=owner.namingItem(previewID),let line=item["text"] as? String,!line.isEmpty {
-                    ((quote.subviews.first as? NSTextField))?.stringValue="“"+line.trimmingCharacters(in:.whitespacesAndNewlines)+"”"
-                }
-                listen.target=self;listen.action=#selector(listenQuickVoice);listen.isBordered=false;listen.title=""
-                listen.image=NSImage(systemSymbolName:"play.circle.fill",accessibilityDescription:"试听");listen.imageScaling = .scaleProportionallyUpOrDown
-                listen.contentTintColor=MeetingVisualStyle.ink;listen.setAccessibilityLabel("试听这个人说的一句");listen.toolTip="试听"
-                listen.translatesAutoresizingMaskIntoConstraints=false;listen.widthAnchor.constraint(equalToConstant:28).isActive=true;listen.heightAnchor.constraint(equalToConstant:28).isActive=true
-                if !spoken.isEmpty,let quote=context.first {
-                    for constraint in quote.constraints where constraint.firstAttribute == .width {constraint.constant=256}
-                    (quote.subviews.first as? NSTextField)?.preferredMaxLayoutWidth=232
-                    let row=NSStackView(views:[listen,quote]);row.spacing=8;row.alignment = .centerY;context[0]=row
-                }
-                title.isHidden=true
-                applyScope()
-            }
-            // The whole-speaker box reads top-down: the line, the name, then people to pick.
-            let lead=personBox && !spoken.isEmpty ? 1:0
-            let tail:[NSView]=[voiceChips,candidates,scope,learn,status,buttons]
-            var ordered:[NSView]=[title]
-            if personBox {ordered+=Array(context.prefix(lead));ordered.append(field);ordered+=Array(context.dropFirst(lead))}
-            else {ordered+=context;ordered.append(field)}
-            fields=ordered+tail
+        let aboutLine=self.fromLine || (speakerKey==nil && quickCandidate==nil)
+        previewID=(aboutLine ? longest(segmentIDs):quickCandidate?.support.first{owner.namingItem($0.id) != nil}?.id ?? longest(groupIDs)) ?? segment
+        let spoken=(aboutLine ? turn?.parts.compactMap{$0.1["text"] as? String}.joined():owner.namingItem(previewID)?["text"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+        listen.target=self;listen.action=#selector(listenQuickVoice);listen.isBordered=false;listen.imageScaling = .scaleProportionallyUpOrDown
+        listen.contentTintColor=MeetingVisualStyle.ink;listen.setAccessibilityLabel("试听这一句");showListening(false)
+        listen.translatesAutoresizingMaskIntoConstraints=false;listen.widthAnchor.constraint(equalToConstant:28).isActive=true;listen.heightAnchor.constraint(equalToConstant:28).isActive=true
+        let heard=NSStackView(views:[listen]);heard.spacing=8;heard.alignment = .centerY
+        if !spoken.isEmpty {
+            let line=NSTextField(wrappingLabelWithString:"“"+spoken+"”");line.font = .systemFont(ofSize:13);line.textColor=MeetingVisualStyle.ink;line.maximumNumberOfLines=3;line.lineBreakMode = .byWordWrapping;line.cell?.truncatesLastVisibleLine=true
+            line.preferredMaxLayoutWidth=232
+            let block=NSView();block.wantsLayer=true;block.layer?.cornerRadius=10;block.layer?.backgroundColor=MeetingVisualStyle.quietFill.cgColor
+            block.translatesAutoresizingMaskIntoConstraints=false;line.translatesAutoresizingMaskIntoConstraints=false;block.addSubview(line)
+            NSLayoutConstraint.activate([line.leadingAnchor.constraint(equalTo:block.leadingAnchor,constant:12),line.trailingAnchor.constraint(equalTo:block.trailingAnchor,constant:-12),
+                                         line.topAnchor.constraint(equalTo:block.topAnchor,constant:8),line.bottomAnchor.constraint(equalTo:block.bottomAnchor,constant:-8),block.widthAnchor.constraint(equalToConstant:256)])
+            heard.addArrangedSubview(block)
         }
+        var counts:[String:Int]=[:]
+        for reading in owner.readingTurns() {if let name=reading.parts.first.flatMap({owner.naming.name(segment:$0.0)}) {counts[name,default:0]+=1}}
+        let own=(speakerKey ?? quickKey).flatMap{owner.naming.displayName(speaker:$0)?.value}
+        meetingNames=counts.filter{$0.key != own}.sorted{$0.value != $1.value ? $0.value>$1.value:$0.key<$1.key}.map(\.key)
+        // From a line in the transcript the box can be about that line alone. A
+        // person already named here keeps their name unless "本场全部" is chosen,
+        // because the voice model sometimes puts a second person into a named voice.
+        scopeSwitch.isHidden=true
+        if self.fromLine,let key=speakerKey ?? quickKey {
+            let turns=owner.readingTurns().filter{turn in turn.parts.contains{owner.naming.key(segment:$0.0)==key}}.count
+            scopeSwitch.segmentCount=2;scopeSwitch.setLabel("只改这一段",forSegment:0);scopeSwitch.setLabel("本场全部 \(turns) 轮",forSegment:1)
+            scopeSwitch.trackingMode = .selectOne;scopeSwitch.controlSize = .small;scopeSwitch.target=self;scopeSwitch.action=#selector(scopeChanged)
+            scopeSwitch.setAccessibilityLabel("修改范围");scopeSwitch.isHidden=false
+            wholeKey=key
+            if owner.naming.name(speaker:key) != nil {setAside=quickCandidate;quickCandidate=nil;speakerKey=nil}
+            scopeSwitch.selectedSegment=speakerKey==nil && quickCandidate==nil ? 0:1
+        }
+        applyScope()
+        let fields:[NSView]=[heard,asks,entry,people,candidates,scopeSwitch,status]
         let column=NSStackView(views:fields);column.orientation = .vertical;column.alignment = .leading;column.spacing=12;column.translatesAutoresizingMaskIntoConstraints=false
         root.addSubview(column)
-        NSLayoutConstraint.activate([column.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:16),column.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-16),column.topAnchor.constraint(equalTo:root.topAnchor,constant:16),column.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-16),status.widthAnchor.constraint(equalTo:field.widthAnchor)])
+        NSLayoutConstraint.activate([column.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:16),column.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-16),column.topAnchor.constraint(equalTo:root.topAnchor,constant:16),column.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-16)])
         let vc=NSViewController();vc.view=root;popover.contentViewController=vc;popover.behavior = .transient;popover.delegate=self
         root.layoutSubtreeIfNeeded();popover.contentSize=NSSize(width:324,height:root.fittingSize.height)
         if showPopover && !owner.documentIsPreview {
-            if let anchor {popover.show(relativeTo:anchor.bounds,of:anchor,preferredEdge:.maxY)}
+            if let anchor {show(from:anchor,anchor.bounds)}
             else if let range=owner.incrementalTranscript.range(forTurn:segment) ?? owner.incrementalTranscript.range(forPart:segment) {
                 let rect=owner.output.firstRect(forCharacterRange:NSRange(location:range.location,length:1),actualRange:nil)
                 let local=owner.output.convert(owner.window.convertFromScreen(rect),from:nil)
-                popover.show(relativeTo:local,of:owner.output,preferredEdge:.maxY)
-                popover.contentViewController?.view.window?.makeFirstResponder(field)
+                show(from:owner.output,local)
             }
-            if quickCandidate==nil {service=SharedPersonIdentityService(root:owner.root);search()}
-            if (speakerKey != nil || fromLine) && quickCandidate==nil {listenQuickVoice()}
+            popover.contentViewController?.view.window?.makeFirstResponder(field)
+            service=SharedPersonIdentityService(root:owner.root);search();listenQuickVoice()
         }
         refreshValidity()
-        if quickCandidate==nil {
-            owner.voiceprintManagementOwner.voiceprintService?.profiles { [weak self] archive,_ in
-                self?.voiceSpellings=(archive?.knownPeople ?? []).flatMap{person in ([person.name]+person.aliases).map{($0,person.name)}};self?.refreshVoiceChips()
-            }
+        owner.voiceprintManagementOwner.voiceprintService?.profiles { [weak self] archive,_ in
+            self?.voiceSpellings=(archive?.knownPeople ?? []).flatMap{person in ([person.name]+person.aliases).map{($0,person.name)}};self?.refreshPeople()
         }
         _ = item
     }
-    // Everyone the voice library knows, under any spelling, so typing an old name
-    // reaches that person instead of quietly starting a second one.
-    private func refreshVoiceChips() {
-        let query=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
-        var seen=Set<String>()
-        let matches=query.isEmpty ? []:voiceSpellings.filter{$0.spelling.lowercased().contains(query) && $0.name != field.stringValue && seen.insert($0.name).inserted}.prefix(3).map(\.name)
-        for view in voiceChips.arrangedSubviews {voiceChips.removeArrangedSubview(view);view.removeFromSuperview()}
-        for name in matches {
-            let chip=NSButton(title:name,target:self,action:#selector(pickVoiceName(_:)));chip.bezelStyle = .rounded;chip.controlSize = .small
-            chip.setAccessibilityLabel("选择声音库里的 "+name);voiceChips.addArrangedSubview(chip)
+    // A popover closes as soon as the view it hangs on is removed or hidden. The
+    // avatar row is rebuilt every few seconds while people talk, which closed
+    // this box mid-word. The window itself outlives both the row and the text.
+    func show(from view:NSView,_ rect:NSRect) {
+        guard let host=view.window?.contentView else{return}
+        let visible=view.convert(rect,to:host).intersection(host.bounds)
+        // A line scrolled out of sight still gets its box, in the middle of the window.
+        let place=visible.isNull ? NSRect(x:host.bounds.midX,y:host.bounds.midY,width:1,height:1):visible
+        popover.show(relativeTo:place,of:host,preferredEdge:host.isFlipped ? .maxY:.minY)
+    }
+    // One row of names. Before anyone types: the people of this meeting. While
+    // typing: whoever matches, here or in the voice library under any spelling, so
+    // an old name reaches that person instead of quietly starting a second one.
+    private var hasTyped:Bool {let text=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines);return !text.isEmpty && text != openedText}
+    private func refreshPeople() {
+        let text=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines),query=text.lowercased(),typed=hasTyped
+        let offered=typed ? meetingNames.filter{$0.lowercased().contains(query)}+voiceSpellings.filter{$0.spelling.lowercased().contains(query)}.map(\.name):meetingNames
+        var names:[String]=[]
+        for name in offered where name != text && !names.contains(name) && !candidateValues.contains(where:{$0.reference.name==name}) {names.append(name)}
+        for view in people.arrangedSubviews {people.removeArrangedSubview(view);view.removeFromSuperview()}
+        func chip(_ title:String,_ action:Selector,_ label:String) {
+            let button=NSButton(title:title,target:self,action:action);button.bezelStyle = .rounded;button.controlSize = .small;button.lineBreakMode = .byTruncatingTail
+            button.setContentCompressionResistancePriority(.defaultLow,for:.horizontal);button.setAccessibilityLabel(label);people.addArrangedSubview(button)
         }
-        voiceChips.isHidden=matches.isEmpty
+        if quickCandidate != nil,!typed {chip("不是",#selector(rejectQuickVoice),"不是这个人")}
+        for name in names.prefix(typed ? 3:4) {chip(name,#selector(pickName(_:)),"这是"+name)}
+        people.isHidden=people.arrangedSubviews.isEmpty
         resizePopover()
     }
-    @objc private func pickVoiceName(_ sender:NSButton) {
-        field.stringValue=sender.title;selectedPerson=nil;refreshValidity();refreshVoiceChips()
-        if speakerKey != nil || fromLine {commit()} else {popover.contentViewController?.view.window?.makeFirstResponder(field)}
+    // A picked name replaces whatever an input method is still composing; left in
+    // place, that pinyin made the click do nothing.
+    private func pick(_ name:String) {field.abortEditing();field.stringValue=name;settledText=name}
+    @objc private func pickName(_ sender:NSButton) {pick(sender.title);selectedPerson=nil;refreshValidity();commit()}
+    // A known other spelling becomes the library's name for that person. Not when
+    // the typed name is somebody's own name, nor when several people share it, nor
+    // when the library's name is what is being corrected: that would undo the edit.
+    private func libraryName(for typed:String)->String {
+        let same=voiceSpellings.filter{$0.spelling.lowercased()==typed.lowercased()}
+        if same.contains(where:{$0.name==typed}) {return typed}
+        let names=Set(same.map(\.name))
+        guard names.count==1,let name=names.first else{return typed}
+        let current=(speakerKey ?? quickKey).flatMap{owner?.naming.displayName(speaker:$0)?.value} ?? owner?.naming.displayName(segment:openedSegment)?.value
+        return name==current ? typed:name
     }
+    func libraryNameForChecks(_ typed:String,spellings:[(spelling:String,name:String)])->String {voiceSpellings=spellings;return libraryName(for:typed)}
     func onlyThisForChecks() {narrowToThisTurn()}
     var lineScopeForChecks:Int {scopeSwitch.selectedSegment}
-    func wholeForChecks()->Bool {guard wholeKey != nil else{return false};scopeSwitch.selectedSegment=1;scopeChanged();return speakerKey != nil}
+    func wholeForChecks()->Bool {guard wholeKey != nil else{return false};scopeSwitch.selectedSegment=1;scopeChanged();return speakerKey != nil || quickCandidate != nil}
+    var offeredForChecks:[String] {people.arrangedSubviews.compactMap{($0 as? NSButton)?.title}}
     func startTurnWithForChecks(_ id:String) {segmentIDs.insert(id,at:0)}
-    @objc private func narrowToThisTurn() {
-        if wholeKey==nil {wholeKey=speakerKey}
-        speakerKey=nil;scopeSwitch.selectedSegment=0;applyScope()
+    private func narrowToThisTurn() {
+        if wholeKey==nil {wholeKey=speakerKey ?? quickKey}
+        scopeSwitch.selectedSegment=0;scopeChanged()
     }
     @objc private func scopeChanged() {
-        speakerKey=scopeSwitch.selectedSegment==1 ? wholeKey:nil;applyScope()
+        if scopeSwitch.selectedSegment==1 {
+            if let guess=setAside {quickCandidate=guess;setAside=nil} else if quickCandidate==nil {speakerKey=wholeKey}
+        } else {
+            if let guess=quickCandidate {setAside=guess;quickCandidate=nil}
+            speakerKey=nil
+        }
+        applyScope()
         popover.contentViewController?.view.window?.makeFirstResponder(field)
     }
     // A line keeps an empty field (who said it?); the whole voice starts from its name.
     private func applyScope() {
-        guard let owner,let key=wholeKey ?? speakerKey else{return}
-        let current=owner.naming.displayName(speaker:key)?.value
-        if speakerKey==nil {
-            field.placeholderString="这段是谁说的？"
-            if field.stringValue==current {field.stringValue=""}
-        }else {
-            field.placeholderString=current==nil ? "这是谁？":"改名"
-            if field.stringValue.isEmpty,let current {field.stringValue=current}
+        guard let owner else{return}
+        asks.isHidden=quickCandidate==nil
+        let whole=speakerKey != nil || quickCandidate != nil
+        field.placeholderString=whole ? "这是谁？":"这段是谁说的？"
+        if let key=wholeKey ?? speakerKey,let start=(quickCandidate ?? setAside)?.name ?? owner.naming.displayName(speaker:key)?.value {
+            if whole {if field.stringValue.isEmpty {field.stringValue=start};openedText=start}
+            else {if field.stringValue==start {field.stringValue=""};openedText=""}
         }
-        refreshValidity();resizePopover()
+        refreshValidity();refreshPeople()
     }
     private func historySelectionEligible(_ ids:[String])->Bool {
         guard let owner else{return false}
         let items=ids.compactMap{owner.namingItem($0)}
         return items.count==ids.count && historicalVoiceClearSelection(items,session:session)
     }
-    private func historyUnavailableReason()->String {
-        if owner?.voiceprintManagementOwner.recordingBusy==true {return "当前录音或收尾处理中，暂不能学习历史原音。"}
-        return "所选内容尚无足够清晰的单人证据，暂不学习声音。"
-    }
-    @objc private func historyScopeChanged() {
+    private func limitHistoryLearning() {
         guard let owner,owner.isHistoryReader else{return}
-        let ids=scope.state == .on && groupScopeAllowed && scope.isEnabled && !scope.isHidden ? groupIDs:segmentIDs
-        learningAllowed = !owner.voiceprintManagementOwner.recordingBusy && historySelectionEligible(ids)
-        learn.isEnabled=learningAllowed
-        if !learningAllowed {learn.state = .off}
-        learningExplanation=learningAllowed ? "":historyUnavailableReason()
-        learn.toolTip=learningAllowed ? "仅本次确认片段，本机处理不上传；环境备注不证明身份。撤销姓名会撤回对应声音参考。":learningExplanation+"姓名仍可保存。"
-        status.stringValue=learningAllowed ? "仅学习本次明确勾选的片段。":learningExplanation
+        if owner.voiceprintManagementOwner.recordingBusy || !historySelectionEligible(segmentIDs) {learnsVoice=false}
     }
-    func controlTextDidChange(_ obj:Notification) {selectedPerson=nil;refreshValidity();if quickCandidate==nil {search();refreshVoiceChips()}}
+    func controlTextDidChange(_ obj:Notification) {
+        if (field.currentEditor() as? NSTextView)?.hasMarkedText() != true {settledText=field.stringValue}
+        selectedPerson=nil;refreshValidity();search();refreshPeople()}
     func control(_ control:NSControl,textView:NSTextView,doCommandBy commandSelector:Selector)->Bool {
         if commandSelector==#selector(NSResponder.insertNewline(_:)) {if textView.hasMarkedText(){return false};commit();return true}
         if commandSelector==#selector(NSResponder.cancelOperation(_:)) {cancelDraft=true;popover.close();return true}
@@ -334,81 +286,69 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
     }
     var pendingQuickName:String? {quickSaveInFlight && currentQuickContext ? quickCandidate?.name:nil}
     var speakerSaveInFlight:Bool {quickSaveInFlight && currentQuickContext}
-    @objc func editQuickName() {
-        guard quickCandidate != nil else{return}
-        if let draft=owner?.confirmationDrafts[draftKey],!draft.isEmpty {field.stringValue=draft;refreshValidity()}
-        quickEditing=true;field.isHidden=false;field.placeholderString="输入正确姓名";confirm.title="保存";changeName.isHidden=true
-        resizePopover()
-        DispatchQueue.main.async { [weak self] in
-            guard let self,self.popover.isShown,self.currentQuickContext else{return}
-            self.popover.contentViewController?.view.window?.makeFirstResponder(self.field)
-            self.field.currentEditor()?.selectAll(nil)
-        }
-    }
     @objc func rejectQuickVoice() {
-        guard currentQuickContext,let owner,let key=quickKey,let candidate=quickCandidate,owner.voiceprintRecommendation(for:key)==candidate else{return}
+        guard currentQuickContext,let owner,let key=quickKey,let candidate=quickCandidate else{return}
+        // More speech keeps changing the evidence; the answer is about the person.
+        guard owner.voiceprintRecommendation(for:key)?.personID==candidate.personID else{showQuickStatus("候选已变化，请重新打开。");return}
         let previous=owner.naming
         guard owner.naming.dismissAutoName(key) else{return}
         let revision=owner.naming.correctionRevision
-        quickSaveInFlight=true;confirm.isEnabled=false;reject.isEnabled=false;changeName.isEnabled=false;stopQuickPreview();owner.refreshQuickVoiceCandidate()
+        quickSaveInFlight=true;confirm.isEnabled=false;stopQuickPreview();owner.refreshQuickVoiceCandidate()
         owner.persistSessionNames { [weak self,weak owner] result in
             guard let self,let owner else{return};self.quickSaveInFlight=false
             guard self.currentQuickContext else{return}
             switch result {
             case .success:
-                self.committed=true;owner.voiceprintCandidates.removeValue(forKey:key);owner.voiceprintManagementOwner.voiceprintService?.dismiss(key)
-                self.popover.close();owner.showTransientFeedback("已移除候选")
+                owner.voiceprintCandidates.removeValue(forKey:key);owner.voiceprintManagementOwner.voiceprintService?.dismiss(key)
+                // "不是" answers half the question; the box stays open for the other half.
+                self.quickCandidate=nil;self.setAside=nil;self.quickKey=nil;self.speakerKey=key;self.field.stringValue="";self.openedText=""
+                self.applyScope();self.popover.contentViewController?.view.window?.makeFirstResponder(self.field)
+                owner.showTransientFeedback("已移除候选")
             case .failure:
                 if owner.naming.correctionRevision==revision {owner.naming=previous}
-                self.refreshValidity();self.reject.isEnabled=true;self.changeName.isEnabled=true;self.showQuickStatus("未保存，请重试。")
+                self.refreshValidity();self.showQuickStatus("未保存，请重试。")
             }
             owner.markAllTranscriptParentsDirty();owner.refreshOpenSpeakerReview();owner.reloadLibraryAfterVoiceprintNameWrite()
         }
     }
     private func stopQuickPreview() {
-        previewRevision &+= 1;previewJob.cancel();previewPlayer?.stop();previewPlayer=nil;if quickCandidate != nil || speakerKey==nil {listen.title="试听"}
+        previewRevision &+= 1;previewJob.cancel();previewPlayer?.stop();previewPlayer=nil;showListening(false)
         listen.isEnabled = owner?.voiceprintManagementOwner.audioPreviewBlocked != true
     }
+    private func showListening(_ playing:Bool) {
+        listen.image=NSImage(systemSymbolName:playing ? "stop.circle.fill":"play.circle.fill",accessibilityDescription:playing ? "停止":"试听")
+        let blocked=owner?.voiceprintManagementOwner.audioPreviewBlocked==true
+        listen.isEnabled = !blocked;listen.toolTip=blocked ? "录音时试听会被麦克风录进去；暂停后可以听":playing ? "停止":"试听"
+    }
     func stopPreviewForCapture() {stopQuickPreview()}
-    func cancelQuickInteraction() {stopQuickPreview();if quickCandidate != nil {popover.close()}}
+    func cancelQuickInteraction() {stopQuickPreview();if quickCandidate != nil,!(quickEditing && currentQuickContext) {popover.close()}}
     @objc private func listenQuickVoice() {
         if previewPlayer != nil || previewJob.waiting {stopQuickPreview();return}
         guard previewContext,let owner,!owner.voiceprintManagementOwner.audioPreviewBlocked,let cache=openedCache,
-              let id=quickCandidate==nil ? previewID:quickKey.flatMap({key in owner.voiceprintRecommendation(for:key)==quickCandidate ? quickCandidate?.support.first(where:{owner.namingItem($0.id) != nil})?.id:nil}),
-              var item=owner.namingItem(id),let start=item["start"] as? Double,let end=item["end"] as? Double else{return}
+              var item=owner.namingItem(previewID),let start=item["start"] as? Double,let end=item["end"] as? Double else{return}
         item["end"]=min(end,start+6)
         let root=owner.recoveryBase(),savedSession=session,revision=previewRevision
-        if quickCandidate != nil {listen.title="读取中…"};listen.isEnabled=false
+        listen.isEnabled=false
         previewJob.run(work:{try SpeakerAudioPreview.read(root:root,cacheID:cache,session:savedSession,items:[item])}) { [weak self] result in
             guard let self,self.previewContext,self.popover.isShown,self.previewRevision==revision,self.owner?.voiceprintManagementOwner.audioPreviewBlocked != true else{return}
             do {
                 let clip=try result.get(),player=try AVAudioPlayer(data:SpeakerAudioPreview.listeningData(clip.wav));player.delegate=self
                 guard player.prepareToPlay(),player.play() else{throw Failure(code:"quick_voice_play_failed")}
-                self.previewPlayer=player;if self.quickCandidate != nil {self.listen.title="停止"};self.listen.isEnabled=true
-            }catch{self.stopQuickPreview();self.showQuickStatus("原音暂时无法试听，可详细查看。")}
+                self.previewPlayer=player;self.showListening(true)
+            }catch{self.stopQuickPreview();self.showQuickStatus("原音暂时无法试听。")}
         }
     }
     func audioPlayerDidFinishPlaying(_ player:AVAudioPlayer,successfully flag:Bool) {stopQuickPreview()}
-    func audioPlayerDecodeErrorDidOccur(_ player:AVAudioPlayer,error:Error?) {stopQuickPreview();showQuickStatus("试听未完成，可详细查看。")}
+    func audioPlayerDecodeErrorDidOccur(_ player:AVAudioPlayer,error:Error?) {stopQuickPreview();showQuickStatus("试听未完成。")}
     private func search() {
         searchWork?.cancel();service?.cancel()
         let query=field.stringValue
-        guard !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else {
-            showCandidates([]);showQueryStatus("输入姓名，或选择已有的人。");return
-        }
+        guard hasTyped else {showCandidates([]);return}
         let work=DispatchWorkItem { [weak self] in self?.service?.search(query:query) { [weak self] result in
             guard let self,self.field.stringValue==query,!self.committed else{return}
-            switch result {
-            case .success(let values):self.showCandidates(Array(values.prefix(3)));if values.isEmpty {self.showQueryStatus("未找到已有的人；也可以只保存本场姓名。")}
-            case .failure:self.showCandidates([]);self.showQueryStatus("已有人员暂时无法查询；仍可保存本场姓名。")
-            }
+            self.showCandidates(Array(((try? result.get()) ?? []).prefix(3)))
         }}
         searchWork=work;DispatchQueue.main.asyncAfter(deadline:.now()+0.2,execute:work)
-    }
-    private func showQueryStatus(_ message:String) {
-        guard speakerKey==nil else{return}
-        status.stringValue=message+(learningExplanation.isEmpty ? "":"\n"+learningExplanation)
-        if let view=popover.contentViewController?.view {view.layoutSubtreeIfNeeded();popover.contentSize=NSSize(width:324,height:view.fittingSize.height)}
     }
     func showCandidates(_ values:[SharedPersonCandidate]) {
         candidateValues=values
@@ -424,92 +364,76 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
             button.setAccessibilityLabel("选择已有人员："+button.title)
             candidates.addArrangedSubview(button)
         }
-        popover.contentViewController?.view.layoutSubtreeIfNeeded()
-        if let view=popover.contentViewController?.view {popover.contentSize=NSSize(width:324,height:view.fittingSize.height)}
+        candidates.isHidden=values.isEmpty;refreshPeople()
     }
     @objc private func choose(_ sender:NSButton) {
         guard candidateValues.indices.contains(sender.tag) else{return}
-        let value=candidateValues[sender.tag];selectedPerson=value.reference;field.stringValue=value.reference.name
-        showQueryStatus("已选择已有人员，点击确认保存。");refreshValidity()
+        let value=candidateValues[sender.tag];selectedPerson=value.reference;pick(value.reference.name)
+        refreshValidity();commit()
     }
     func setMemoryStatus(_ message:String) {if committed {status.stringValue=message}}
     @objc func commit() {
         guard let owner,confirm.isEnabled,owner.activeSession==session,owner.currentCacheID==openedCache,owner.meetingDocumentGeneration==documentGeneration else{return}
         guard quickCandidate==nil || currentQuickContext else{return}
-        if let editor=field.currentEditor() as? NSTextView,editor.hasMarkedText(){return}
-        let ids=quickCandidate != nil ? groupIDs:(scope.state == .on && groupScopeAllowed && scope.isEnabled && !scope.isHidden ? groupIDs:segmentIDs)
-        if let candidate=quickCandidate,let key=quickKey {
+        if let editor=field.currentEditor() as? NSTextView,editor.hasMarkedText(){showQuickStatus("还在输入拼音，选好字再确认。");return}
+        let ids=quickCandidate != nil ? groupIDs:segmentIDs,voice=speakerKey ?? (quickCandidate != nil ? quickKey:nil)
+        // A name the user is typing does not depend on the suggestion it replaces.
+        if let candidate=quickCandidate,let key=quickKey,!quickEditing {
             // A live speaker adds evidence all the time; the question is still about this person.
-            guard let current=owner.voiceprintRecommendation(for:key),current.personID==candidate.personID,current.name==candidate.name,!ids.isEmpty,groupScopeAllowed else{showQuickStatus("候选已变化，请重新打开。");confirm.isEnabled=false;return}
+            guard let current=owner.voiceprintRecommendation(for:key),current.personID==candidate.personID,current.name==candidate.name,!ids.isEmpty else{showQuickStatus("候选已变化，请重新打开。");confirm.isEnabled=false;return}
             quickCandidate=current
         }
-        if let key=quickKey ?? speakerKey {
+        if let key=voice {
             // Naming a person does not depend on the words of any turn, and a live
             // speaker's own newest turn would otherwise block every save.
             guard owner.naming.key(segment:openedSegment)==owner.naming.canonical(key) else{showQuickStatus("这段内容已更新，请重新打开确认。");confirm.isEnabled=false;return}
         } else {
-            guard ids.allSatisfy({id in (owner.naming.name(segment:id) ?? "")==openedNames[id] && (owner.namingItem(id).map{stamp($0)==fingerprint[id]} ?? false)}) else{showQuickStatus("这段内容已更新，请重新打开确认。");confirm.isEnabled=false;return}
+            // The same holds for a line: live text is polished for a while after it is
+            // spoken. Only a line that is gone, or was renamed meanwhile, has to be asked again.
+            guard ids.allSatisfy({id in (owner.naming.name(segment:id) ?? "")==openedNames[id] && owner.namingItem(id) != nil}) else{showQuickStatus("这段内容已更新，请重新打开确认。");confirm.isEnabled=false;return}
         }
-        if owner.isHistoryReader && quickCandidate==nil && speakerKey==nil {historyScopeChanged()}
+        limitHistoryLearning()
         let typed=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
-        let name=voiceSpellings.first{$0.spelling.lowercased()==typed.lowercased()}?.name ?? typed
+        let name=libraryName(for:typed)
         let previous=owner.naming
         // How 在场 wrote this name before the owner picked an ontology person; sent back once saved.
         let heard=(speakerKey.flatMap{owner.naming.displayName(speaker:$0)?.value} ?? owner.naming.displayName(segment:openedSegment)?.editableValue ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
         let person=selectedPerson.flatMap{$0.name==name && misrecognitionWorthReporting(heard:heard,person:$0) ? $0:nil}
         let confirmationsBefore=owner.naming.voiceConfirmations.count
         let continuousLearningEnabled=VoiceprintLearningPolicy().isEnabled
-        if let key=speakerKey {
-            // Everyone already under this name moves together, so a correction reaches them all.
-            let keys=owner.naming.name(speaker:key).map{current in owner.naming.choices(session:session).filter{owner.naming.name(speaker:$0)==current}} ?? [key]
-            guard owner.naming.renameSpeaker(keys:keys,name:name) else{showQuickStatus("姓名未保存，请重试。");return}
-            owner.cancelPendingVoiceprintMemory()
-            for key in keys {owner.rememberManualVoiceprint(key:key,name:name)}
-        }else if let key=quickKey {
-            guard !owner.naming.values.contains(where:{owner.naming.key(segment:$0.key)==key && $0.value != name}),owner.naming.renameSpeaker(key:key,name:name) else{showQuickStatus("这组已有人工姓名，请详细查看。");return}
-            if let candidate=quickCandidate,continuousLearningEnabled {
-                let learningIDs=candidate.groupConsistent ? groupIDs : candidate.support.map(\.id).filter{groupIDs.contains($0)}
-                owner.naming.attachConfirmation(segmentIDs:learningIDs,name:name,learn:true)
-            }
-            owner.cancelPendingVoiceprintMemory()
-        }else {guard owner.naming.confirmSegments(ids,name:name,person:selectedPerson,learn:continuousLearningEnabled && learningAllowed && learn.state == .on) else{return}}
+        if let key=voice {
+            guard owner.confirmVoice(key,name:name) != nil else{showQuickStatus("姓名未保存，请重试。");return}
+        }else {guard owner.naming.nameLines(ids,name:name,person:selectedPerson,learn:continuousLearningEnabled && learnsVoice) else{return}}
         let revision=owner.naming.correctionRevision
         let operation=owner.naming.voiceConfirmations.count>confirmationsBefore ? owner.naming.voiceConfirmations.last!.id:UUID().uuidString
         let savedSession=session,savedDraftKey=draftKey,savedCache=owner.currentCacheID,savedGeneration=owner.meetingDocumentGeneration
         let turnCount=speakerKey.map{key in owner.readingTurns().filter{turn in turn.parts.contains{owner.naming.key(segment:$0.0)==key}}.count} ?? 0
-        quickSaveInFlight=quickCandidate != nil || speakerKey != nil;confirm.isEnabled=false;field.isEnabled=false;scope.isEnabled=false;learn.isEnabled=false;reject.isEnabled=false;changeName.isEnabled=false;showQuickStatus("正在保存…");stopQuickPreview();owner.refreshQuickVoiceCandidate()
+        quickSaveInFlight=quickCandidate != nil || speakerKey != nil;confirm.isEnabled=false;field.isEnabled=false;showQuickStatus("正在保存…");stopQuickPreview();owner.refreshQuickVoiceCandidate()
         owner.persistSessionNames { [weak self,weak owner] result in
             self?.quickSaveInFlight=false
             guard let owner,owner.activeSession==savedSession,owner.currentCacheID==savedCache,owner.meetingDocumentGeneration==savedGeneration else{return}
             switch result {
             case .success:
                 self?.committed=true;owner.confirmationDrafts.removeValue(forKey:savedDraftKey)
-                if let key=self?.quickKey {owner.voiceprintCandidates.removeValue(forKey:key)}
+                if let key=voice {owner.voiceprintCandidates.removeValue(forKey:key)}
                 if self?.quickCandidate != nil,let cache=savedCache,owner.naming.correctionRevision==revision {owner.quickVoiceUndoScope=(savedSession,cache,savedGeneration,revision)}
                 let confirmation=self?.speakerKey != nil ? "已改为「"+name+"」：本场 \(turnCount) 轮，后面的发言也会用这个名字":self?.fromLine==true ? "这段已改为「"+name+"」，其他发言不变":self?.quickCandidate==nil ? "姓名已保存":name+" · 已确认"
                 self?.popover.close();owner.showTransientFeedback(confirmation,nameUndo:true);owner.refreshOpenSpeakerReview();owner.reloadLibraryAfterVoiceprintNameWrite()
                 if let person {SharedPersonIdentityService(root:owner.root).reportMisrecognition(person:person,heard:heard,session:savedSession,operation:operation)}
             case .failure:
                 if owner.naming.correctionRevision==revision {owner.naming=previous;owner.markAllTranscriptParentsDirty()}
-                self?.field.isEnabled=true;self?.learn.isEnabled=self?.learningAllowed ?? false;self?.scope.isEnabled=self?.groupScopeAllowed ?? false;self?.reject.isEnabled=true;self?.changeName.isEnabled=true;self?.refreshValidity();self?.showQuickStatus("姓名未保存，请重试。");owner.refreshOpenSpeakerReview()
+                self?.field.isEnabled=true;self?.refreshValidity();self?.showQuickStatus("姓名未保存，请重试。");owner.refreshOpenSpeakerReview()
                 owner.showTransientFeedback("姓名未保存，请点姓名重试")
             }
         }
         owner.markAllTranscriptParentsDirty()
     }
-    @objc private func undo() {owner?.undoName();popover.close()}
-    @objc private func pickMeetingName(_ sender:NSButton) {
-        field.stringValue=sender.title;selectedPerson=nil;refreshValidity()
-        if speakerKey != nil || fromLine {commit();return}
-        popover.contentViewController?.view.window?.makeFirstResponder(field)
-    }
-    @objc private func openDetails() {popover.close();owner?.openSpeakerReview(for:owner?.naming.key(segment:openedSegment))}
     func popoverDidClose(_ notification:Notification) {
         stopQuickPreview()
         searchWork?.cancel();service?.cancel()
         guard let owner else{return}
         if cancelDraft {owner.confirmationDrafts.removeValue(forKey:draftKey)}
-        else if !committed {owner.confirmationDrafts[draftKey]=field.stringValue}
+        else if !committed,let settledText {owner.confirmationDrafts[draftKey]=settledText}
         // A dismissal must not override navigation made while the editor was open.
         // Transcript rendering already preserves its own live anchor; its changed
         // revision also makes the old popover anchor obsolete.

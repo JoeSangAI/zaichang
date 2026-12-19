@@ -95,6 +95,9 @@ MEETING_REQUEST_SECONDS = 60
 # A single image can take ~18 minutes with only a few events in between;
 # twenty silent minutes means the turn is lost, not slow.
 TURN_STALL_SECONDS = 20 * 60
+# Item types that are tool calls, for the answer timing log.
+TIMED_TOOL_ITEMS = ("dynamicToolCall", "mcpToolCall", "commandExecution", "webSearch", "fileChange",
+                    "imageView", "imageGeneration")
 # Listening re-sends the whole thread on every call: wake less often, and
 # hold a batch open while it carries only a few words.
 LISTEN_BATCH_SECONDS = 60.0
@@ -488,6 +491,8 @@ class AssistantRuntime:
         self.revisions: dict[str, int] = {}
         self.turn_modes: dict[str, str] = {}
         self.turn_outputs: dict[str, str] = {}
+        # Per-turn timing for the answer timing log: seconds only, never prompt or answer text.
+        self.turn_timing: dict[str, dict] = {}
         self.listener_calls: dict[str, dict[str, tuple[str, dict]]] = {}
         self.activities: dict[str, str] = {}
         self.pending_requests: dict[str, dict] = {}
@@ -1639,6 +1644,7 @@ class AssistantRuntime:
             self.listener_calls.pop(task_id, None)
             self.turn_modes.pop(task_id, None)
             self.turn_outputs.pop(task_id, None)
+            self.turn_timing.pop(task_id, None)
             self.activities.pop(task_id, None)
             self._dismiss_requests(task_id)
             await self._snapshot(workspace_id)
@@ -1737,12 +1743,19 @@ class AssistantRuntime:
         request = row["lane"] == "request"
         self.activities[task_id] = "正在思考…" if request else "正在开始…"
         thread_id = None
+        # Queue time from the moment the message was stored; the rest on the monotonic clock.
+        marks = {"picked": time.monotonic(), "queue_seconds": round(max(0.0, self.clock() - row["created"]), 2)}
         try:
             options = self._request_thread()
             if not request:
                 options["developer_instructions"] = self._worker_prompt()
             model, effort = options["model"], options["effort"]
+            marks["model"] = model
+            opening = time.monotonic()
             result = await self.runtime.start_thread(self.cwd, **options)
+            marks["session_seconds"] = round(time.monotonic() - opening, 2)
+            pool = result.get("pool") if isinstance(result.get("pool"), dict) else {}
+            marks["warm"], marks["waited_for_warming_seconds"] = pool.get("warm"), pool.get("waited_for_warming_seconds")
             thread_id = result["thread"]["id"]
             logging.getLogger(__name__).warning('zaichang-model-route %s', _compact({
                 'kind': 'work', 'requested_model': model, 'requested_effort': effort,
@@ -1750,6 +1763,10 @@ class AssistantRuntime:
                 'task_id': task_id, 'thread_id': thread_id}))
             self.runtime_threads.add(thread_id)
             self._set_task(task_id, thread_id=thread_id)
+            if marks["warm"]:
+                # The spare was just used: make the next one now, not after this answer, so a
+                # follow-up question asked meanwhile also finds a ready session.
+                self._keep_house()
             if self.store.task(task_id)["status"] == "cancelling":
                 self._set_task(task_id, **self._stopped(error="cancelled"))
                 return
@@ -1765,6 +1782,7 @@ class AssistantRuntime:
                 task = f"\n\n本次任务（{source}）：{row['title']}\n{row['goal']}"
             prompt = (self._history_prompt(workspace_id, exclude=task_id) + "\n"
                       + self._context_text(self.contexts.get(workspace_id, {})) + task)
+            marks["prompt_chars"] = len(prompt)
             await self._run_turn(task_id, thread_id, prompt)
         except asyncio.CancelledError:
             self._set_task(task_id, status="interrupted", turn_id=None, error="shutdown_no_replay")
@@ -1784,6 +1802,8 @@ class AssistantRuntime:
             # Work threads are one-shot; nothing resumes them.
             if thread_id:
                 self.runtime_threads.discard(thread_id)
+            with contextlib.suppress(Exception):
+                self._log_answer_timing(task_id, row, marks)
             self.turn_ready[task_id].set()
             self.turn_modes.pop(task_id, None)
             self.turn_outputs.pop(task_id, None)
@@ -1852,6 +1872,7 @@ class AssistantRuntime:
             options["execution_directory"] = str(output)
             options["full_access"] = self._user_requested(task_id)
             prompt += f"\n本轮作品目录：{output}。"
+        timing = self.turn_timing[task_id] = {"started": time.monotonic(), "tool_open": {}, "tool_seconds": 0.0, "tool_calls": 0}
         result = await self.runtime.start_turn(thread_id, prompt, **options)
         turn_id = result["turn"]["id"]
         self._set_task(task_id, turn_id=turn_id)
@@ -1905,6 +1926,7 @@ class AssistantRuntime:
                 await self._check_retry_deadline(task_id, thread_id, turn_id, retrying_since)
                 continue
             heard = loop.time()
+            self._time_event(timing, method, params)
             if method.startswith("item/") or method == "thread/tokenUsage/updated":
                 retrying_since = None
                 await self._link_changed(down=False)
@@ -1939,6 +1961,49 @@ class AssistantRuntime:
                     raise RuntimeErrorCode(code if code in ("runtime_disconnected", "rpc_outcome_unknown",
                                                            "model_unreachable", "auth_required") else "turn_failed")
                 return
+
+    @staticmethod
+    def _time_event(timing: dict, method: str, params: dict):
+        """Marks when a turn first said anything, when it ended, and how long its tool calls took."""
+        now = time.monotonic()
+        timing.setdefault("first_event", now)
+        if method == "item/agentMessage/delta":
+            timing.setdefault("first_token", now)
+        item = params.get("item") or {}
+        if item.get("type") in TIMED_TOOL_ITEMS and item.get("id"):
+            if method == "item/started":
+                timing["tool_open"].setdefault(item["id"], now)
+            elif method == "item/completed" and item["id"] in timing["tool_open"]:
+                timing["tool_seconds"] += now - timing["tool_open"].pop(item["id"])
+                timing["tool_calls"] += 1
+        if method == "turn/completed":
+            timing["completed"] = now
+            if isinstance(params.get("timing"), dict):
+                # Claude Code reports its own tools' start and end; its built-in tools announce only the start here.
+                timing["reported_tools"] = params["timing"]
+
+    def _log_answer_timing(self, task_id: str, row, marks: dict):
+        timing = self.turn_timing.pop(task_id, None) or {}
+        turn_start = timing.get("started")
+        def since(start, key):
+            return round(timing[key] - start, 2) if start is not None and key in timing else None
+        tools = timing.get("reported_tools") or {"tool_calls": timing.get("tool_calls", 0),
+                                                 "tool_seconds": round(timing.get("tool_seconds", 0.0), 2)}
+        final = self.store.task(task_id)
+        lanes = getattr(self.runtime, "lanes", None) or {}
+        logging.getLogger(__name__).warning("zaichang-answer-timing %s", _compact({
+            "task_id": task_id, "lane": row["lane"], "origin": row["origin"], "provider": lanes.get("work"),
+            "model": marks.get("model"), "status": final["status"] if final else None,
+            "error": final["error"] if final else None,
+            "queue_seconds": marks.get("queue_seconds"),
+            "session_seconds": marks.get("session_seconds"), "warm_session": marks.get("warm"),
+            "waited_for_warming_seconds": marks.get("waited_for_warming_seconds"),
+            "prompt_chars": marks.get("prompt_chars"),
+            "first_event_seconds": since(turn_start, "first_event"),
+            "first_token_seconds": since(turn_start, "first_token"),
+            "model_seconds": since(turn_start, "completed"),
+            "tool_calls": tools.get("tool_calls"), "tool_seconds": tools.get("tool_seconds"),
+            "total_seconds": round(marks["queue_seconds"] + time.monotonic() - marks["picked"], 2)}))
 
     async def _handle_event(self, task_id, method, params):
         if method == 'thread/tokenUsage/updated':

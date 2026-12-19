@@ -55,6 +55,16 @@ struct SessionDisplayName {
     /// A value fit to prefill a name field.
     var editableValue:String {isDoubt ? "":value}
 }
+/// Only the enabled names and their revision are needed for presentation.
+/// No recordings, embeddings or learning history are kept by the library.
+struct VoiceNameIndex:Equatable {
+    let revision:Int
+    let names:[String:String]
+    init(_ archive:VoiceprintArchive) {
+        revision=archive.revision
+        names=Dictionary(uniqueKeysWithValues:archive.people.filter(\.enabled).map{($0.id,$0.name)})
+    }
+}
 struct SessionAutoName:Codable,Equatable {
     let key:SessionSpeakerKey;let personID:String;let name:String;let archiveRevision:Int
     let support:[VoiceprintEvidenceRef]
@@ -132,7 +142,7 @@ struct SessionNames {
         guard let name,!ids.isEmpty,ids.count<=4096,let session=ids.first.flatMap({sessions[$0]}),ids.allSatisfy({sessions[$0]==session}) else{return false}
         let changes=ids.map{Change.sentence($0,sentenceNames[$0])}
         remember(.batch(changes))
-        for id in ids {if let key=key(segment:id){suppressAuto(key,bumpRevision:false)};sentenceNames[id]=name}
+        for id in ids {sentenceNames[id]=name}
         attachConfirmation(segmentIDs:ids,name:name,person:person,learn:learn)
         return true
     }
@@ -160,7 +170,7 @@ struct SessionNames {
         if let checked=voiceCheckName(segment:segment) {return SessionDisplayName(value:checked,origin:.voiceCheck)}
         if let manual=name(segment:segment) {return SessionDisplayName(value:manual,origin:.manual)}
         guard let key=key(segment:segment) else{return nil}
-        if let value=voiceSuggestion(for:key),validatedVoiceRevisions[value.personID]==value.archiveRevision,
+        if let value=voiceSuggestion(for:key),let known=validatedVoiceRevisions[value.personID],known>=value.archiveRevision,
            value.recognizedSupport?.contains(where:{$0.id==segment && segmentRevisions[segment]==$0.revision && bindings[segment]==key})==true {
             return SessionDisplayName(value:value.name,origin:.voiceprint)
         }
@@ -169,7 +179,11 @@ struct SessionNames {
     // Restored per-span decisions become visible only against the current bank.
     // This gate is transient: a cache file cannot authorize its own identity.
     mutating func validateVoiceprintArchive(_ archive:VoiceprintArchive?) {
-        validatedVoiceRevisions=Dictionary(uniqueKeysWithValues:(archive?.people.filter(\.enabled) ?? []).map{($0.id,archive!.revision)})
+        validateVoiceNameIndex(archive.map(VoiceNameIndex.init))
+    }
+    mutating func validateVoiceNameIndex(_ index:VoiceNameIndex?) {
+        guard let index else{validatedVoiceRevisions=[:];return}
+        validatedVoiceRevisions=index.names.mapValues{_ in index.revision}
     }
     func displayName(speaker:SessionSpeakerKey)->SessionDisplayName? {
         let key=canonical(speaker)
@@ -183,8 +197,12 @@ struct SessionNames {
         guard let value=voiceSuggestions[key],
               key==speaker,autoNames[key]==nil,!autoSuppressed.contains(key),speakerNames[key]==nil,
               !aliases.keys.contains(key),!aliases.values.contains(key),
-              !hasManualBinding(for:key),supportIsCurrent(value,key:key) else{return nil}
+              supportIsCurrent(value,key:key) else{return nil}
         return value
+    }
+    /// What each voice shows automatically now, for the matcher to keep or overturn.
+    func shownAutoNames(session:String)->[SessionSpeakerKey:SessionAutoName] {
+        autoNames.merging(voiceSuggestions.filter{$0.value.recognizedSupport != nil}){full,_ in full}.filter{$0.key.session==session && speakerNames[$0.key]==nil}
     }
     func autoNameIsSuppressed(_ key:SessionSpeakerKey)->Bool {autoSuppressed.contains(canonical(key))}
     func autoNamedKeys(personID:String)->[SessionSpeakerKey] {Array(Set((Array(autoNames.values)+Array(voiceSuggestions.values)).filter{$0.personID==personID}.map(\.key)))}
@@ -295,18 +313,27 @@ struct SessionNames {
         let previous=correctionRevision;suppressAuto(key);return correctionRevision != previous
     }
     // An automatic label never pins model bindings or enters the human undo stack.
-    @discardableResult mutating func reconcileAutoVoiceprint(key:SessionSpeakerKey,candidate:VoiceprintRecommendation?,conflictingEvidence:Bool=false)->Bool {
+    // The one rule for keeping it: a shown name changes only when the voice
+    // evidence speaks against it, or when the user changes it. Silence is not
+    // evidence: the matcher says so with `undecided` (too few samples to judge).
+    // Naming a voice outranks its automatic name and leaves it underneath, so
+    // undo returns to it; correcting one line says nothing about the others.
+    @discardableResult mutating func reconcileAutoVoiceprint(key:SessionSpeakerKey,candidate:VoiceprintRecommendation?,conflictingEvidence:Bool=false,undecided:Bool=false)->Bool {
         guard canonical(key)==key else{return false}
+        if speakerNames[key] != nil {return false}
         if conflictingEvidence {let previous=correctionRevision;suppressAuto(key);return correctionRevision != previous}
+        if undecided {return false}
         let validCandidate=candidate.map{validVoiceRecommendation($0,key:key)} ?? false
-        let eligible = !autoSuppressed.contains(key) && speakerNames[key]==nil &&
+        // Matching runs off the main thread: a verdict about words that have
+        // since been revised is late, not contrary. The next one decides.
+        if candidate != nil,!validCandidate {return false}
+        let eligible = !autoSuppressed.contains(key) &&
             !aliases.keys.contains(key) && !aliases.values.contains(key) &&
-            bindings.contains(where:{$0.value==key}) && !hasManualBinding(for:key)
+            bindings.contains(where:{$0.value==key})
         let suggestion:SessionAutoName? = candidate.flatMap { value in
             guard !value.groupConsistent,validCandidate,eligible else{return nil}
             var recognized=value.recognizedSupport
-            if let current=recognized,let previous=voiceSuggestions[key],previous.personID==value.personID,
-               previous.archiveRevision==value.archiveRevision,let old=previous.recognizedSupport {
+            if let current=recognized,let previous=voiceSuggestions[key],previous.personID==value.personID,let old=previous.recognizedSupport {
                 recognized=Array((old.filter{ref in segmentRevisions[ref.id]==ref.revision && bindings[ref.id]==key && !current.contains(where:{$0.id==ref.id})}+current).suffix(256))
             }
             return SessionAutoName(key:key,personID:value.personID,name:value.name,archiveRevision:value.archiveRevision,support:value.support,recognizedSupport:recognized)
@@ -353,12 +380,6 @@ struct SessionNames {
         Set(value.support.map(\.id)).count==value.support.count &&
         value.support.allSatisfy{$0.id.count<=256 && $0.revision>=0 && segmentRevisions[$0.id]==$0.revision && bindings[$0.id]==key}
     }
-    private func hasManualBinding(for key:SessionSpeakerKey)->Bool {
-        // Inspect only manual edits, rather than scanning every utterance for
-        // every displayed name. Binding and alias semantics remain identical.
-        sentenceNames.keys.contains{bindings[$0].map{canonical($0)==key} ?? false} ||
-            correctedBindings.contains{bindings[$0].map{canonical($0)==key} ?? false}
-    }
     @discardableResult mutating func observeSemanticName(_ event:[String:Any])->Bool {
         let changed=semanticMatcher.observe(event);var updated=false
         for key in changed {
@@ -389,12 +410,12 @@ struct SessionNames {
         for id in ids {personReferences.removeValue(forKey:id)}
         voiceConfirmations.removeAll{!Set($0.segmentIDs).isDisjoint(with:ids)}
     }
-    mutating func set(segment:String,name:String) {if let key=key(segment:segment){suppressAuto(key,bumpRevision:false)};remember(.sentence(segment,sentenceNames[segment]));sentenceNames[segment]=normalized(name)}
+    mutating func set(segment:String,name:String) {remember(.sentence(segment,sentenceNames[segment]));sentenceNames[segment]=normalized(name)}
     mutating func setSpeaker(segment:String,name:String) {
         guard let key=key(segment:segment) else {set(segment:segment,name:name);return}
         let affected=bindings.filter{canonical($0.value)==key}.map(\.key)
         let pins=Dictionary(uniqueKeysWithValues:affected.map{($0,correctedBindings.contains($0))})
-        suppressAuto(key,bumpRevision:false)
+        if normalized(name)==nil {suppressAuto(key,bumpRevision:false)}  // clearing a name asks for no name
         remember(.speaker(segment,key,speakerNames[key],sentenceNames[segment],pins));speakerNames[key]=normalized(name);sentenceNames.removeValue(forKey:segment)
         // Naming all this person's existing turns confirms their current bindings.
         // Future unconfirmed turns still follow model evidence; equal names do not merge identities.
@@ -403,7 +424,8 @@ struct SessionNames {
     @discardableResult mutating func renameSpeaker(key:SessionSpeakerKey,name:String)->Bool {
         renameSpeaker(keys:[key],name:name)
     }
-    @discardableResult mutating func renameSpeaker(keys:[SessionSpeakerKey],name:String)->Bool {
+    @discardableResult mutating func renameSpeaker(keys:[SessionSpeakerKey],name:String)->Bool {renameSpeaker(keys:keys,name:name,with:[])}
+    private mutating func renameSpeaker(keys:[SessionSpeakerKey],name:String,with lines:[Change])->Bool {
         var keys=Array(Set(keys.map{canonical($0)}))
         keys.sort {
             if $0.source != $1.source {return $0.source<$1.source}
@@ -421,13 +443,43 @@ struct SessionNames {
             for id in affected {previousSentences[id] = .some(sentenceNames[id]);previousPins[id]=correctedBindings.contains(id)}
             changes.append(.speakerGroup(key,speakerNames[key],previousSentences,previousPins))
         }
-        for key in keys {suppressAuto(key,bumpRevision:false)}
-        remember(.batch(changes))
+        // A line the user gave to someone else stays with them: naming the voice
+        // is about the lines that carried its name.
+        let renamed=Dictionary(uniqueKeysWithValues:keys.map{key in (key,(affectedByKey[key] ?? []).filter{followsVoice($0,key,newName:name)})})
+        remember(.batch(changes+lines))
         for key in keys {
             speakerNames[key]=name
-            for id in affectedByKey[key] ?? [] {sentenceNames.removeValue(forKey:id);correctedBindings.insert(id)}
+            for id in renamed[key] ?? [] {sentenceNames.removeValue(forKey:id);correctedBindings.insert(id)}
         }
         return true
+    }
+    /// The user says who a voice is. Everything in this meeting already shown
+    /// under its old name moves together: other voices, and single lines.
+    /// Returns the voices that now carry the name, or nil when nothing was saved.
+    mutating func nameVoice(_ speaker:SessionSpeakerKey,name raw:String)->[SessionSpeakerKey]? {
+        let key=canonical(speaker)
+        guard let name=normalized(raw) else{return nil}
+        let shown=displayName(speaker:key)?.value
+        let keys=shown.map{shown in choices(session:key.session).filter{displayName(speaker:$0)?.value==shown}} ?? [key]
+        let loose=speakerNames[key].map{old in sentenceNames.filter{$0.value==old && old != name && sessions[$0.key]==key.session && !keys.contains(self.key(segment:$0.key) ?? key)}.map(\.key).sorted()} ?? []
+        let lines=loose.map{Change.sentence($0,sentenceNames[$0])}
+        guard renameSpeaker(keys:keys,name:name,with:lines) else{return nil}
+        for id in loose {sentenceNames[id]=name}
+        return keys
+    }
+    /// The user says who spoke these lines, and nothing about the rest. Lines of
+    /// someone this meeting already knows join that person.
+    @discardableResult mutating func nameLines(_ ids:[String],name raw:String,person:SharedPersonReference?=nil,learn:Bool)->Bool {
+        guard let name=normalized(raw),let session=ids.first.flatMap({sessions[$0]}) else{return false}
+        if let target=choices(session:session).first(where:{speakerNames[$0]==name}),
+           assignBatch(segmentIDs:ids,to:target,humanConfirmed:true) {
+            attachConfirmation(segmentIDs:ids,name:name,person:person,learn:learn);return true
+        }
+        return confirmSegments(ids,name:name,person:person,learn:learn)
+    }
+    private func followsVoice(_ id:String,_ key:SessionSpeakerKey,newName:String)->Bool {
+        guard let own=sentenceNames[id] else{return true}
+        return own==newName || own==speakerNames[key] || own==autoNames[key]?.name
     }
     func assignmentWouldChange(segment:String,to target:SessionSpeakerKey)->Bool {
         key(segment:segment) != canonical(target) || sentenceNames[segment] != nil
@@ -439,7 +491,6 @@ struct SessionNames {
               ids.allSatisfy({sessions[$0]==target.session}) else{return false}
         let changed=ids.filter{assignmentWouldChange(segment:$0,to:target)}
         guard !changed.isEmpty else{return false}
-        suppressAuto(target,bumpRevision:false);for id in changed {if let prior=key(segment:id){suppressAuto(prior,bumpRevision:false)}}
         let changes=changed.map{id in Change.assignment(id,bindings[id],sentenceNames[id],target,speakerNames[target],correctedBindings.contains(id))}
         remember(.batch(changes))
         for id in changed {bindings[id]=target;correctedBindings.insert(id);sentenceNames.removeValue(forKey:id)}
@@ -476,7 +527,6 @@ struct SessionNames {
         let target=canonical(target)
         guard humanConfirmed,sessions[segment]==target.session,choices(session:target.session).contains(target),speakerNames.count<=128 else{return false}
         guard assignmentWouldChange(segment:segment,to:target) || name.map({normalized($0) != speakerNames[target]}) == true else{return false}
-        suppressAuto(target,bumpRevision:false);if let prior=key(segment:segment){suppressAuto(prior,bumpRevision:false)}
         remember(.assignment(segment,bindings[segment],sentenceNames[segment],target,speakerNames[target],correctedBindings.contains(segment)));bindings[segment]=target;correctedBindings.insert(segment);sentenceNames.removeValue(forKey:segment)
         if let name=name {speakerNames[target]=normalized(name)};return true
     }
@@ -537,8 +587,8 @@ struct SessionNames {
     private struct Snapshot:Codable {let schema:Int;let session:String;let sentences:[String:String];let speakers:[Named];let assignments:[Assignment];let aliases:[Alias];let order:[SessionSpeakerKey]?;let runAnchors:[RunAnchor]?;let autoNames:[SessionAutoName]?;let voiceSuggestions:[SessionAutoName]?;let autoSuppressed:[SessionSpeakerKey]?;let semanticNames:[SessionSemanticName]?;let personReferences:[String:SharedPersonReference]?;let voiceConfirmations:[SessionVoiceConfirmation]?;let undo:[Change]?}
     func snapshot(session:String)throws->Data {
         let confirmedAnchors=runAnchors.values.filter{$0.session==session && confirmed($0.id)}
-        let currentSuggestions=voiceSuggestions.values.filter{$0.key.session==session && autoNames[$0.key]==nil && supportIsCurrent($0,key:$0.key) && !autoSuppressed.contains($0.key) && speakerNames[$0.key]==nil && !aliases.keys.contains($0.key) && !aliases.values.contains($0.key) && !hasManualBinding(for:$0.key)}
-        let value=Snapshot(schema:2,session:session,sentences:sentenceNames.filter{sessions[$0.key]==session},speakers:speakerNames.filter{$0.key.session==session}.map{Named(key:$0.key,name:$0.value)},assignments:correctedBindings.compactMap{id in guard let key=bindings[id],key.session==session else{return nil};return Assignment(id:id,key:key)},aliases:aliases.filter{$0.key.session==session}.map{Alias(from:$0.key,to:$0.value)},order:speakerOrder.filter{$0.session==session},runAnchors:confirmedAnchors.isEmpty ? nil:confirmedAnchors,autoNames:autoNames.values.filter{$0.key.session==session},voiceSuggestions:currentSuggestions.isEmpty ? nil:currentSuggestions,autoSuppressed:Array(autoSuppressed.filter{$0.session==session}),semanticNames:semanticNames.values.filter{$0.key.session==session},personReferences:personReferences.filter{sessions[$0.key]==session},voiceConfirmations:voiceConfirmations.filter{$0.session==session},undo:undoStack)
+        let currentSuggestions=voiceSuggestions.values.filter{$0.key.session==session && autoNames[$0.key]==nil && supportIsCurrent($0,key:$0.key) && !autoSuppressed.contains($0.key) && speakerNames[$0.key]==nil && !aliases.keys.contains($0.key) && !aliases.values.contains($0.key)}
+        let value=Snapshot(schema:2,session:session,sentences:sentenceNames.filter{sessions[$0.key]==session},speakers:speakerNames.filter{$0.key.session==session}.map{Named(key:$0.key,name:$0.value)},assignments:correctedBindings.compactMap{id in guard let key=bindings[id],key.session==session else{return nil};return Assignment(id:id,key:key)},aliases:aliases.filter{$0.key.session==session}.map{Alias(from:$0.key,to:$0.value)},order:speakerOrder.filter{$0.session==session},runAnchors:confirmedAnchors.isEmpty ? nil:confirmedAnchors,autoNames:autoNames.values.filter{$0.key.session==session && speakerNames[$0.key]==nil},voiceSuggestions:currentSuggestions.isEmpty ? nil:currentSuggestions,autoSuppressed:Array(autoSuppressed.filter{$0.session==session}),semanticNames:semanticNames.values.filter{$0.key.session==session},personReferences:personReferences.filter{sessions[$0.key]==session},voiceConfirmations:voiceConfirmations.filter{$0.session==session},undo:undoStack)
         return try JSONEncoder().encode(value)
     }
     mutating func restore(_ originalData:Data,session:String,events:[[String:Any]] = [],directory:URL?=nil)throws {
@@ -584,7 +634,7 @@ struct SessionNames {
         }
         for row in savedSuggestions {
             let supported=row.support.allSatisfy{segmentRevisions[$0.id]==$0.revision && bindings[$0.id]==row.key}
-            if supported && speakerNames[row.key]==nil && !autoSuppressed.contains(row.key) && canonical(row.key)==row.key && !aliases.keys.contains(row.key) && !aliases.values.contains(row.key) && !hasManualBinding(for:row.key) {
+            if supported && speakerNames[row.key]==nil && !autoSuppressed.contains(row.key) && canonical(row.key)==row.key && !aliases.keys.contains(row.key) && !aliases.values.contains(row.key) {
                 voiceSuggestions[row.key]=row
             } else {restoredAutoNameInvalidated=true}
         }

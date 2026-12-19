@@ -320,6 +320,37 @@ class IndependentCloudSessionContract(unittest.TestCase):
                 req['resume_upload_confirmed']=True;cfg=gui_worker.cloud_session_config(req);self.assertTrue(cfg['resumeUploadConfirmed']);self.assertEqual(cfg['session'],'local-session')
 
 class PackagedWorkerLock(unittest.TestCase):
+    def test_terminal_capture_releases_device_while_transcript_drains(self):
+        # Replay both native capture_stopped receipts with the actual file lock.
+        # No audio, credentials or external services are involved.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'worker.lock'
+            for gate in ('draining_saved_audio', 'closed'):
+                with self.subTest(gate=gate), live_trial.single_instance(path) as previous:
+                    token = gui_worker._capture_lease.set(previous)
+                    try:
+                        terminal = dict(type='capture_stopped', session='old', capture=False,
+                                        capture_gate='closed', upload_gate=gate)
+                        for change in (dict(type='recording_paused'), dict(session='new'),
+                                       dict(capture_gate='open'), dict(upload_gate='open'),
+                                       dict(capture=True), dict(type='processing_started')):
+                            self.assertNotIn('capture_released',
+                                             gui_worker.release_finished_capture(dict(terminal, **change), 'old'))
+                            with self.assertRaises(ValueError):
+                                live_trial.single_instance(path)
+                        receipt = gui_worker.release_finished_capture(terminal, 'old')
+                        self.assertTrue(receipt['capture_released'])
+                        with live_trial.single_instance(path):
+                            # Late events or cleanup from the previous worker cannot release the new lock.
+                            self.assertNotIn('capture_released', gui_worker.release_finished_capture(terminal, 'old'))
+                            previous.close()
+                            with self.assertRaises(ValueError):
+                                live_trial.single_instance(path)
+                    finally:
+                        gui_worker._capture_lease.reset(token)
+                with live_trial.single_instance(path):
+                    pass
+
     def test_worker_releases_exclusive_lock_on_return_and_bad_input(self):
         import io
         with tempfile.TemporaryDirectory() as folder:

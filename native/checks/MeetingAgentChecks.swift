@@ -286,6 +286,7 @@ import SQLite3
     let labels = descendants(panel).compactMap { $0 as? NSTextField }.map { $0.stringValue }
     guard labels.contains("\(AssistantProfile.name)正在旁听"), labels.contains("正在旁听") else { throw Failure(code: "listener_labels") }
     guard panel.composeMarkedTextForChecks("se w") else { throw Failure(code: "composer_placeholder_hidden_while_composing") }
+    if let failure = panel.composerClickFailureForChecks() { throw Failure(code: failure) }
     // Renaming reaches the panel at once and an empty name restores the default (isolated QA data root).
     try AssistantProfile.save(name: "阿满")
     panel.apply(["workspace_id": "listener", "runtime_status": "ready", "proactive": true, "listening": true,

@@ -66,10 +66,9 @@ import AppKit
     }
     let controller=SpeakerConfirmationController(owner:view);view.confirmationController=controller;controller.present(segment:"confirmed-0")
     controller.showCandidates([SharedPersonCandidate(reference:ref,organization:"合成组织")])
-    let choice=controller.candidates.arrangedSubviews.first as! NSButton;choice.performClick(nil)
-    controller.learn.state = .on
-    try check(view.naming.voiceConfirmations.isEmpty,"selecting_candidate_does_not_confirm_or_train")
-    controller.commit();try pump{view.naming.personReference(segment:"confirmed-0")==ref && !view.confirmationController!.field.isEnabled}
+    try check(view.naming.voiceConfirmations.isEmpty && controller.learnsVoice,"opening_and_searching_do_not_confirm_or_train")
+    // Clicking a person is the answer: it saves.
+    (controller.candidates.arrangedSubviews.first as! NSButton).performClick(nil);try pump{view.naming.personReference(segment:"confirmed-0")==ref && !view.confirmationController!.field.isEnabled}
     view.cacheWriteQueue.sync{};try pump{(try? store.load()) != nil}
     view.voiceprintService!.queue.sync{}
     try check((try store.load())!.people.isEmpty,"one_confirmed_sample_does_not_claim_voice_ready")
@@ -111,7 +110,7 @@ import AppKit
     try check(imageView.fittingSize.width<=360,"long_candidate_does_not_expand_popover_beyond_compact_width")
     imageController.field.stringValue="  "
     imageController.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:imageController.field))
-    try check(imageController.candidates.arrangedSubviews.isEmpty && !imageController.confirm.isEnabled && imageController.status.stringValue=="输入姓名，或选择已有的人。","empty_name_clears_candidates_without_false_lookup_error")
+    try check(imageController.candidates.arrangedSubviews.isEmpty && !imageController.confirm.isEnabled && imageController.status.isHidden,"empty_name_clears_candidates_without_false_lookup_error")
     let otherCache=cacheRoot.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at:otherCache,withIntermediateDirectories:true)
     try JSONSerialization.data(withJSONObject:["session":"unrelated-history"]).write(to:otherCache.appendingPathComponent("meeting.json"))
@@ -147,7 +146,7 @@ import AppKit
     try check(speakerLinks.contains(speakerLinkPrefix+"w-0"),"speaker_name_in_transcript_is_a_link_to_rename_the_person")
     try check(whole.textView(whole.output,clickedOnLink:speakerLinkPrefix+"w-0",at:0),"clicking_a_speaker_name_opens_the_editor")
     let wholeEditor=whole.confirmationController!
-    try check(wholeEditor.scope.isHidden && wholeEditor.learn.isHidden && wholeEditor.status.isHidden,"speaker_name_editor_defaults_to_the_whole_person_without_options")
+    try check(wholeEditor.lineScopeForChecks==1 && wholeEditor.status.isHidden,"speaker_name_editor_defaults_to_the_whole_person_without_options")
     if let content=wholeEditor.popover.contentViewController?.view {
         content.frame=NSRect(origin:.zero,size:content.fittingSize);content.layoutSubtreeIfNeeded()
         if let bitmap=content.bitmapImageRepForCachingDisplay(in:content.bounds) {content.cacheDisplay(in:content.bounds,to:bitmap);try bitmap.representation(using:.png,properties:[:])!.write(to:directory.appendingPathComponent("whole-speaker-popover.png"))}
@@ -177,6 +176,12 @@ import AppKit
     whole.naming.applyVoiceChecks(["w-9":"合成甲"])
     try check(whole.naming.extendSpeakerConfirmations(session:wholeSession) && whole.naming.voiceConfirmations.contains{$0.segmentIDs.contains("w-9")} && !whole.naming.extendSpeakerConfirmations(session:wholeSession),"end_of_capture_covers_turns_the_voice_check_heard_once")
     whole.naming.applyVoiceChecks([:])
+    // Live text is still being polished while someone types; the line is the same line.
+    let polishing=SpeakerConfirmationController(owner:whole);polishing.present(segment:"w-7",showPopover:false)
+    polishing.field.stringValue="合成戊";polishing.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:polishing.field));whole.receive(spoken(7,slot:2,vector:voice(1,5),revision:2,text:"这是润色后的合成发言。"));polishing.commit()
+    try check(whole.naming.name(segment:"w-7")=="合成戊" && whole.naming.name(speaker:slot2)==nil,"polished_live_text_does_not_block_naming_a_line")
+    try wholePump{!polishing.field.isEnabled};whole.cacheWriteQueue.sync{};_=RunLoop.current.run(mode:.default,before:Date().addingTimeInterval(0.05))
+    whole.undoName();try wholePump{whole.naming.name(segment:"w-7")==nil}
     // A line of someone already named asks about that line; the voice keeps its name.
     try check(whole.textView(whole.output,clickedOnLink:speakerLinkPrefix+"w-0",at:0) && whole.confirmationController!.field.stringValue.isEmpty && whole.confirmationController!.lineScopeForChecks==0,"a_named_line_opens_on_this_line_only")
     try check(whole.confirmationController!.wholeForChecks() && whole.confirmationController!.field.stringValue=="合成甲","choosing_the_whole_meeting_prefills_the_name")
@@ -297,27 +302,26 @@ import AppKit
     retry.naming.set(segment:"confirmed-0",name:"人工甲");retry.naming.set(segment:"confirmed-1",name:"人工乙")
     try retry.settleTranscriptForOfflineReview()
     let retryController=SpeakerConfirmationController(owner:retry);retry.confirmationController=retryController;retryController.present(segment:"confirmed-0")
-    try check(!retryController.scope.isEnabled,"manual_conflict_disables_group_before_save")
-    retryController.field.stringValue="人工丙";retryController.learn.state = .off;retryController.commit()
+    retryController.field.stringValue="人工丙";retryController.learnsVoice=false;retryController.commit()
     try pump{retryController.field.isEnabled && retryController.status.stringValue.contains("未保存")}
-    try check(!retryController.scope.isEnabled && retry.naming.name(segment:"confirmed-1")=="人工乙","save_failure_preserves_original_group_conflict_guard")
+    try check(retry.naming.name(segment:"confirmed-0")=="人工甲" && retry.naming.name(segment:"confirmed-1")=="人工乙","a_failed_save_restores_the_earlier_names")
     let retryFolder=retry.recoveryBase().appendingPathComponent(retry.currentCacheID!)
     try FileManager.default.createDirectory(at:retryFolder,withIntermediateDirectories:true)
-    retryController.scope.state = .on;retryController.commit();retry.cacheWriteQueue.sync{}
+    retryController.commit();retry.cacheWriteQueue.sync{}
     try pump{retry.naming.name(segment:"confirmed-0")=="人工丙" && !retryController.field.isEnabled}
-    try check(retry.naming.name(segment:"confirmed-1")=="人工乙" && retry.naming.name(segment:"confirmed-2")==nil,"retry_cannot_expand_into_manually_conflicting_group")
+    try check(retry.naming.name(segment:"confirmed-1")=="人工乙" && retry.naming.name(segment:"confirmed-2")==nil,"naming_one_line_never_reaches_the_rest_of_its_voice")
     retry.isHistoryReader=true
     let historical=SpeakerConfirmationController(owner:retry);historical.present(segment:"confirmed-0")
-    try check(historical.learn.isEnabled && historical.learn.state == .on,"historical_learning_reuses_explicit_standing_local_permission")
+    try check(historical.learnsVoice,"historical_learning_reuses_explicit_standing_local_permission")
     retry.newMeetingRequested=true
     let finishing=SpeakerConfirmationController(owner:retry);finishing.present(segment:"confirmed-0")
-    try check(!finishing.learn.isEnabled && finishing.learn.state == .off,"historical_learning_disabled_while_pending_new_meeting")
+    try check(!finishing.learnsVoice,"historical_learning_disabled_while_pending_new_meeting")
     retry.newMeetingRequested=false
     retry.isHistoryReader=false
     var overlap=event(4);overlap["speaker"]=["basis":"multiple","reason":"overlap"]
     retry.receive(overlap);try retry.settleTranscriptForOfflineReview()
     let mixed=SpeakerConfirmationController(owner:retry);mixed.present(segment:"confirmed-4")
-    try check(!mixed.learn.isEnabled && mixed.learn.state == .off,"overlapping_speech_does_not_offer_voice_training")
+    try check(!mixed.learnsVoice,"overlapping_speech_does_not_offer_voice_training")
     retry.showTransientFeedback("姓名已保存",nameUndo:true)
     try check(!retry.diagnostic.isHidden && retry.feedbackUndoButton?.isHidden==false,"confirmation_success_shows_lightweight_undo")
     retry.showTransientFeedback("文件夹已打开")
@@ -339,7 +343,7 @@ import AppKit
     let blockedWrite=DispatchSemaphore(value:0)
     detached.cacheWriteQueue.async{_ = blockedWrite.wait(timeout:.now()+5)}
     var temporary:SpeakerConfirmationController?=SpeakerConfirmationController(owner:detached)
-    detached.confirmationController=temporary;temporary!.present(segment:"confirmed-0");temporary!.field.stringValue="未保存的人工名";temporary!.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:temporary!.field));temporary!.learn.state = .off;temporary!.commit()
+    detached.confirmationController=temporary;temporary!.present(segment:"confirmed-0");temporary!.field.stringValue="未保存的人工名";temporary!.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:temporary!.field));temporary!.learnsVoice=false;temporary!.commit()
     try check(detached.naming.name(segment:"confirmed-0")=="未保存的人工名","detached_save_probe_reaches_real_pending_confirmation")
     weak var released=temporary
     detached.showSpeakerConfirmation("confirmed-1");temporary=nil
@@ -397,7 +401,7 @@ import AppKit
     }
     let (view,key)=try makeView(),controller=editor(view)
     try check(view.voiceCandidateButton?.isHidden==false && view.voiceCandidateButton?.title=="合成人物？","quick_candidate_is_available_directly_above_transcript")
-    try check(controller.field.isHidden && controller.learn.isHidden && controller.scope.isHidden && controller.confirm.title=="确认" && controller.status.isHidden,"quick_confirmation_starts_without_name_form_scope_checkboxes_or_learning_controls")
+    try check(controller.field.stringValue=="合成人物" && controller.confirm.isEnabled && controller.offeredForChecks==["不是"] && controller.status.isHidden,"a_guess_is_one_name_to_accept_replace_or_refuse")
     try check(view.naming.name(speaker:key)==nil && view.naming.voiceConfirmations.isEmpty,"opening_quick_confirmation_never_confirms_or_enrolls")
     try check(controller.popover.contentSize.width==324 && controller.popover.contentSize.height<=250,"quick_confirmation_has_compact_native_bounds")
     if let content=controller.popover.contentViewController?.view {
@@ -405,6 +409,20 @@ import AppKit
         if let bitmap=content.bitmapImageRepForCachingDisplay(in:content.bounds) {content.cacheDisplay(in:content.bounds,to:bitmap);if let data=bitmap.representation(using:.png,properties:[:]) {try data.write(to:directory.appendingPathComponent("quick-voice-confirmation.png"))}}
         window.contentView=nil;window.close()
     }
+    // Losing focus must never save: only Enter or a button does.
+    try check(controller.field.action==nil && controller.field.cell?.sendsActionOnEndEditing==false,"leaving_the_name_field_never_saves")
+    // The avatar row is rebuilt while people talk; the box must outlive the avatar clicked.
+    let typing=try makeView().0,open=editor(typing)
+    let row=NSWindow(contentRect:NSRect(x:40,y:200,width:420,height:260),styleMask:[.titled],backing:.buffered,defer:false);row.isReleasedWhenClosed=false;row.alphaValue=0
+    let avatar=NSButton(title:"发言人",target:nil,action:nil);avatar.frame=NSRect(x:20,y:200,width:90,height:24);row.contentView!.addSubview(avatar);row.orderFrontRegardless()
+    open.popover.animates=false;open.show(from:avatar,avatar.bounds);open.popover.contentViewController?.view.window?.alphaValue=0
+    open.field.stringValue="打到一半"
+    let opened=open.popover.isShown
+    avatar.removeFromSuperview();try await Task.sleep(nanoseconds:300_000_000)
+    try check(opened && open.popover.isShown && open.field.stringValue=="打到一半" && typing.naming.values.isEmpty,"rebuilding_the_avatar_row_leaves_the_open_name_box_alone")
+    open.popover.close();row.close()
+    let spellings=[(spelling:"小张",name:"张三"),(spelling:"张三",name:"张三"),(spelling:"小李",name:"李四"),(spelling:"小李",name:"李思"),(spelling:"王五",name:"赵六"),(spelling:"王五",name:"王五"),(spelling:"合成旧名",name:"合成人物")]
+    try check(controller.libraryNameForChecks("小张",spellings:spellings)=="张三" && controller.libraryNameForChecks("小李",spellings:spellings)=="小李" && controller.libraryNameForChecks("王五",spellings:spellings)=="王五","another_spelling_resolves_only_when_it_means_one_person")
     controller.commit()
     try await waitFor{view.diagnostic.stringValue.contains("已确认")}
     try check(view.naming.name(speaker:key)=="合成人物" && view.naming.name(segment:"quick-3")==nil,"quick_confirmation_names_only_the_displayed_group")
@@ -414,11 +432,14 @@ import AppKit
     try restored.restore(saved,session:key.session)
     try check(restored.name(speaker:key)=="合成人物" && restored.voiceConfirmations.isEmpty,"quick_name_survives_reopen_without_voice_learning_authorization")
     view.undoName();try await waitFor{!view.quickVoiceUndoPending}
-    try check(view.naming.name(speaker:key)==nil && view.naming.autoNameIsSuppressed(key),"quick_undo_uses_name_history_and_keeps_unconfirmed_group_suppressed")
+    try check(view.naming.name(speaker:key)==nil && view.naming.voiceSuggestion(for:key)?.name=="合成人物","quick_undo_returns_to_the_unanswered_question")
+    _=view.naming.renameSpeaker(key:key,name:"合成人物")
+    let respell=SpeakerConfirmationController(owner:view);respell.present(segment:"quick-0",showPopover:false,wholeSpeaker:true)
+    try check(respell.libraryNameForChecks("合成旧名",spellings:spellings)=="合成旧名","correcting_the_library_spelling_is_not_turned_back")
     let (edited,editedKey)=try makeView(),edit=editor(edited)
-    edit.editQuickName();edit.field.stringValue="正确姓名";edit.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:edit.field));edit.commit()
+    edit.field.stringValue="正确姓名";edit.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:edit.field));edit.commit()
     try await waitFor{edited.diagnostic.stringValue.contains("已确认")}
-    try check(edited.naming.name(speaker:editedKey)=="正确姓名" && edited.naming.voiceConfirmations.isEmpty,"quick_correction_reveals_name_field_only_on_request")
+    try check(edited.naming.name(speaker:editedKey)=="正确姓名" && edited.naming.voiceConfirmations.isEmpty,"typing_over_the_guess_corrects_it")
     let editFile=base.appendingPathComponent(edited.currentCacheID!).appendingPathComponent("session-names.json"),editBackup=editFile.appendingPathExtension("fixture-backup")
     edited.cacheWriteQueue.sync{}
     try FileManager.default.moveItem(at:editFile,to:editBackup);try FileManager.default.createDirectory(at:editFile,withIntermediateDirectories:true)
@@ -449,6 +470,10 @@ import AppKit
     rejectEditor.rejectQuickVoice()
     try await waitFor{rejected.diagnostic.stringValue=="已移除候选"}
     try check(rejected.naming.autoNameIsSuppressed(rejectedKey) && rejected.naming.name(speaker:rejectedKey)==nil,"quick_rejection_removes_candidate_without_naming_or_learning")
+    try check(rejectEditor.field.stringValue.isEmpty && rejectEditor.field.isEnabled && rejectEditor.offeredForChecks.isEmpty,"after_no_the_box_still_asks_who_it_is")
+    rejectEditor.field.stringValue="真正的人";rejectEditor.controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:rejectEditor.field));rejectEditor.commit()
+    try await waitFor{rejected.diagnostic.stringValue.contains("真正的人")}
+    try check(rejected.naming.name(speaker:rejectedKey)=="真正的人","the_name_after_no_names_the_voice")
     try check(try Data(contentsOf:store.file)==originalArchive,"quick_open_confirm_correct_reject_and_undo_leave_voice_archive_unchanged")
     let (learningView,learningKey)=try makeView()
     learningView.receive(["type":"segment","session":learningKey.session,"segment_id":"quick-unsupported","revision":1,"source_id":"mic","track":"mic","epoch":"quick","start":20.0,"end":23.0,"final":true,"end_time_known":true,"text":"未参与候选的合成发言。","speaker":["basis":"anonymous_cluster","source_id":"mic","epoch":"quick","cluster_id":0]])

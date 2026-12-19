@@ -499,12 +499,13 @@ fileprivate enum MeetingRecordDetailsReader {
                       let size = chunk["bytes"] as? Int, size >= 0, size <= 320_000, size % 2 == 0,
                       let start = chunk["start_sample"] as? Int, start == total / 2 else { return .invalid }
                 let filename = String(format: "%@-%06d.pcm", manifest.track, index)
-                let file = folder.appendingPathComponent(filename)
+                let file = MeetingAudioChunkFile.storedURL(folder.appendingPathComponent(filename)) ?? folder.appendingPathComponent(filename)
                 var fileStat = stat()
                 guard lstat(file.path, &fileStat) == 0,
                       (fileStat.st_mode & S_IFMT) == S_IFREG,
                       fileStat.st_size >= 0 else { return .invalid }
-                let actualSize = Int(fileStat.st_size)
+                // A FLAC chunk's size is that of the PCM it decodes to.
+                guard let actualSize = file.pathExtension == "flac" ? (try? MeetingAudioChunkFile.flacStreamInfoBytes(file)) : Int(fileStat.st_size) else { return .invalid }
                 let isLast = index == manifest.chunks.count - 1
                 if actualSize == size {
                     guard size > 0 else { return .invalid }
@@ -585,7 +586,7 @@ extension Delegate {
         recordDetailsJob.run(work: {
             var item = cached
             if item == nil, let cacheID, UUID(uuidString: cacheID) != nil {
-                item = try cachedMeetings(in: base).first { $0.id == cacheID }
+                item = try cachedMeeting(in:base,id:cacheID)
             }
             return try MeetingRecordDetailsReader.snapshot(item: item, title: fallbackTitle, live: live)
         }) { [weak self] result in

@@ -28,6 +28,31 @@ import AppKit
     let archive=VoiceprintArchive(schema:1,partition:SpeakerEmbeddingBackend.partition,inputKind:request.inputKind,revision:1,people:people)
     var matcher=VoiceprintMatcher(archive:archive);matcher.reset(session:session);matcher.importSavedEvidence(result.evidence)
     try check(matcher.recommendation(key)?.name==people[0].name,"saved_features_use_same_strict_matcher")
+    if let match=matcher.recommendation(key) {
+        func rotated(_ name:String,_ revision:Int,partial:Bool=false)->VoiceprintRecommendation {
+            VoiceprintRecommendation(personID:match.personID,name:name,archiveRevision:revision,evidenceCount:match.evidenceCount,
+                support:Array(match.support.reversed()),groupConsistent:!partial,recognizedSupport:partial ? Array(match.support.prefix(1)):nil)
+        }
+        try check(sameVoiceHeading(match,rotated(match.name,match.archiveRevision)),"unchanged_heading_does_not_repaint_on_sample_rotation")
+        try check(!sameVoiceHeading(match,rotated(people[1].name,match.archiveRevision)) && !sameVoiceHeading(match,rotated(match.name,match.archiveRevision+1)) &&
+                  !sameVoiceHeading(match,rotated(match.name,match.archiveRevision,partial:true)) && !sameVoiceHeading(match,nil),"rename_bank_revision_partial_and_retraction_refresh_heading")
+    }
+    guard let saved=try SavedVoiceSnapshot.prepare(folder:folder,session:session,domain:request.inputKind),
+          let newNames=try saved.merged(result:result,archive:archive) else{throw Failure(code:"saved_voice_detached_match_missing")}
+    var checkedNames=SessionNames()
+    for event in events {checkedNames.register(segment:event["segment_id"] as! String,item:event)}
+    try checkedNames.restore(newNames,session:session,events:events,directory:folder)
+    checkedNames.validateVoiceprintArchive(archive)
+    try check(checkedNames.autoName(for:key)?.name==people[0].name && checkedNames.name(speaker:key)==nil && checkedNames.voiceConfirmations.isEmpty,
+              "detached_pass_has_same_match_without_manual_or_enrollment")
+    try check(try SavedVoiceSnapshot.readNames(folder)==nil,"detached_scoring_alone_does_not_write")
+    let hidden=DeferredVoiceWork()
+    let ticket=SavedVoiceTicket(schema:1,cacheID:folder.lastPathComponent,session:session,fingerprint:historicalVoiceHash(pcm),state:"pending")
+    hidden.enqueue(ticket);hidden.enqueue(ticket);hidden.running=ticket
+    let reserved=hidden.job.reserve();hidden.cancel()
+    try check(!hidden.job.isCurrent(reserved) && hidden.running==nil && hidden.pending.count==1,"detached_cancel_preserves_one_debt_and_blocks_old_commit")
+    hidden.finish(ticket);hidden.enqueue(ticket)
+    try check(hidden.pending.isEmpty,"settled_projection_not_repeated_on_reload")
     matcher.importSavedEvidence([SavedVoiceRecognitionEvidence(id:"echo-on-other-track",revision:1,key:key,sample:VoiceprintSample(session:session,source:"remote",epoch:"remote",start:0,end:2,vector:vector(0)))])
     try check(matcher.retainedEvidenceCount==3,"same_utterance_on_two_sources_counts_as_one_independent_example")
     let outlier=SavedVoiceRecognitionEvidence(id:"outlier",revision:1,key:key,sample:VoiceprintSample(session:session,source:"mic",epoch:key.epoch,start:12,end:14,vector:vector(4)))
@@ -47,7 +72,9 @@ import AppKit
     reopenedSpans.validateVoiceprintArchive(archive)
     try check(reopenedSpans.displayName(segment:"saved-0")?.value==people[0].name,"current_bank_restores_qualified_span_name")
     var staleBank=archive;staleBank.revision+=1;reopenedSpans.validateVoiceprintArchive(staleBank)
-    try check(reopenedSpans.displayName(segment:"saved-0")==nil,"changed_bank_withdraws_old_per_span_decision_until_rematched")
+    try check(reopenedSpans.displayName(segment:"saved-0")?.value==people[0].name,"a_newer_bank_keeps_per_span_names_until_rematched")
+    var removed=archive;removed.revision+=1;removed.people.removeAll{$0.id==people[0].id};reopenedSpans.validateVoiceprintArchive(removed)
+    try check(reopenedSpans.displayName(segment:"saved-0")==nil,"a_person_removed_from_the_bank_withdraws_per_span_names")
     var optedOut=archive;optedOut.people[0].enabled=false;reopenedSpans.validateVoiceprintArchive(optedOut)
     try check(reopenedSpans.displayName(segment:"saved-0")==nil,"disabled_person_withdraws_saved_per_span_name")
     var nearVector=[Double](repeating:0,count:192);nearVector[0]=0.65;nearVector[1]=sqrt(1-0.65*0.65)
@@ -98,7 +125,10 @@ import AppKit
     let meeting=CachedMeeting(id:folder.lastPathComponent,directory:folder,date:Date(),writtenBytes:pcm.count,pendingBytes:0,occupiedBytes:pcm.count,tracks:["mic"],audioCleaned:false,warning:false,retiredBytes:0)
     try view.applyRecovery(meeting,payload:RecoveryPayload(meeting))
     for _ in 0..<100 where launched==0 {try await Task.sleep(nanoseconds:10_000_000)}
+    view.scheduleSavedVoiceRecognition()
+    try await Task.sleep(nanoseconds:20_000_000)
     try check(launched==1,"opening_history_schedules_matching_after_name_restore")
+    try check(pending != nil && launched==1,"overlapping_projection_and_reader_share_one_match")
     pending?(pendingToken!,.success(try JSONEncoder().encode(result)))
     for _ in 0..<100 where view.naming.displayName(speaker:key)==nil {try await Task.sleep(nanoseconds:10_000_000)}
     try check(view.naming.displayName(speaker:key)?.origin == .voiceprint && view.naming.name(speaker:key)==nil,"saved_result_reaches_actual_history_display_as_automatic_name")

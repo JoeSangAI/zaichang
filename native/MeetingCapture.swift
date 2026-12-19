@@ -1084,7 +1084,7 @@ actor Lane {
 
 func asrProviderFailure(_ header:[String:Any],track:String)->String {
     let raw=header["error_code"] as? String ?? "unknown"
-    let allowed=Set(["CLIENT_ERROR","SERVER_ERROR","REQUEST_TIMEOUT","IDLE_TIMEOUT","InvalidApiKey","InvalidParameter","AccessDenied","QuotaExceeded","NoAudioData","RequestTimeout","IdleTimeout","ModelNotFound","ResponseTimeout","401","403"])
+    let allowed=Set(["CLIENT_ERROR","SERVER_ERROR","REQUEST_TIMEOUT","IDLE_TIMEOUT","InvalidApiKey","InvalidParameter","AccessDenied","QuotaExceeded","NoAudioData","RequestTimeout","IdleTimeout","ModelNotFound","ResponseTimeout","401","403","Arrearage"])
     return "asr_task_failed:"+track+":"+(allowed.contains(raw) ? raw:"redacted")
 }
 func transientASRFailure(_ code:String)->Bool {
@@ -1425,7 +1425,7 @@ func journalTransportFixture(root:URL,fixture:URL) async throws->[String:Any] {
     let parkFinals=parkLog.filter{$0["type"] as? String=="segment" && $0["final"] as? Bool==true}
     precondition(parkFinals.count==3 && parkFinals.allSatisfy{($0["start"] as? Double ?? 0)>=10.4} && parkStore.committed("asr")==416000)
     try FileManager.default.removeItem(at:parkFolder)
-    let remaining=try FileManager.default.contentsOfDirectory(atPath:folder.path);precondition(!remaining.contains{$0.hasSuffix(".pcm")})
+    let remaining=try FileManager.default.contentsOfDirectory(atPath:folder.path);precondition(!remaining.contains{$0.hasSuffix(".pcm") || $0.hasSuffix(".flac")})
     return ["type":"journal_transport_fixture","passed":8,"silence_not_resent":true,"silence_not_uploaded":true,"network":false,"capture":false,"cloud_asr":false,"protocol_mock":true,"same_production_lane_and_retry_loop":true,"recovery_verified":true,"tail_confirmed":true,"metrics":metrics]
 }
 func resumeCachedMeeting(config:Config,id:String,base:URL=meetingCacheRoot(),factory:(()->ASRSocket)?=nil,retryLimit:Int=16,retryDelay:Double=1) async throws {
@@ -1433,7 +1433,7 @@ func resumeCachedMeeting(config:Config,id:String,base:URL=meetingCacheRoot(),fac
     let directory=base.appendingPathComponent(id,isDirectory:true)
     let writerLease=try await SessionCacheWriterLease.acquireForRecovery(directory:directory)
     defer {writerLease.release()}
-    guard let meeting=try cachedMeetings(in:base,recoverInterrupted:false).first(where:{$0.id==id}),!meeting.audioCleaned else{throw Failure(code:"cache_scope_invalid")}
+    guard let meeting=try cachedMeeting(in:base,id:id,recoverInterrupted:false),!meeting.audioCleaned else{throw Failure(code:"cache_scope_invalid")}
     let old=try meeting.replayEvents();let metadata=try meeting.metadata();let session=metadata["session"] as? String ?? old.first?["session"] as? String ?? id
     guard session==config.session,old.allSatisfy({($0["session"] as? String ?? session)==session}) else{throw Failure(code:"cache_session_mismatch")}
     var approved=metadata,metadataChanged=false
@@ -1559,6 +1559,20 @@ struct CaptureControlAcknowledgement {
                       Bundle.main.object(forInfoDictionaryKey:"LocalRecordingAllowed") as? Bool==true else{throw Failure(code:"cache_recovery_scope_invalid")}
                 let result=try recoverInterruptedSessionCache(at:meetingCacheRoot().appendingPathComponent(args[2],isDirectory:true))
                 print(String(data:try JSONSerialization.data(withJSONObject:result.json,options:[.sortedKeys]),encoding:.utf8)!);return
+            }
+            if args.count==3,args[1]=="--compress-session-audio" {
+                // Lossless storage migration for one stopped meeting of this user's library.
+                guard UUID(uuidString:args[2]) != nil,Bundle.main.object(forInfoDictionaryKey:"OfflineOnly") as? Bool != true else{throw Failure(code:"cache_scope_invalid")}
+                emit(try compressSessionAudio(at:meetingCacheRoot().appendingPathComponent(args[2],isDirectory:true)));return
+            }
+            if args.count==4,args[1]=="--compress-session-audio-fixture" {
+                guard Bundle.main.object(forInfoDictionaryKey:"OfflineOnly") as? Bool==true,
+                      let root=Bundle.main.object(forInfoDictionaryKey:"AdapterRoot") as? String,
+                      UUID(uuidString:args[2]) != nil else{throw Failure(code:"offline_fixture_scope_invalid")}
+                let runtime=URL(fileURLWithPath:root).appendingPathComponent(".runtime",isDirectory:true).resolvingSymlinksInPath()
+                let base=URL(fileURLWithPath:args[3],isDirectory:true).standardizedFileURL.resolvingSymlinksInPath()
+                guard (base.path==runtime.path || base.path.hasPrefix(runtime.path+"/")),FileManager.default.fileExists(atPath:base.path) else{throw Failure(code:"offline_fixture_scope_invalid")}
+                emit(try compressSessionAudio(at:base.appendingPathComponent(args[2],isDirectory:true)));return
             }
             if args.count==4,args[1]=="--recover-session-cache-fixture" {
                 guard Bundle.main.object(forInfoDictionaryKey:"OfflineOnly") as? Bool==true,
@@ -1939,6 +1953,14 @@ struct CaptureControlAcknowledgement {
             // Final local finish annotates the entire retained transcript before close.
             for lane in lanes.values {await lane.stop()}
             for store in journals.values {store.wait()}
+            // Capture has stopped and this process still holds the writer lock:
+            // finish compressing the sealed chunks this run wrote. Older tracks
+            // of an appended meeting are left to the migration tool.
+            for store in journals.values {store.waitForCompression()}
+            let written=Set(physical.values).union(journals.values.map{$0.track})
+            let rawTracks=written.flatMap{track->[String] in track=="mic" ? ["mic-raw","reference"]:track.hasPrefix("mic-g") ? ["mic-raw-"+track.dropFirst(4),"reference-"+track.dropFirst(4)]:[]}
+            let present=Set((try? meetingAudioTracks(in:cacheDirectory,transcriptOnly:false)) ?? [])
+            _ = MeetingAudioChunkFile.compressSealedChunks(in:cacheDirectory,tracks:Array(written.union(rawTracks).intersection(present)).sorted())
             for box in boxes.values {box.clear()};for box in modelBoxes.values {box.clear()}
             var health:[String:Any]=["type":"health","session":config.session,"elapsed_seconds":recordingEnded]
             for track in active {var metrics=boxes[track]!.metrics().merging(await lanes[track]!.metrics()){_,new in new};let model=modelBoxes[track]!.metrics();metrics["speaker_backlog_seconds"]=model["buffered_audio_seconds"];metrics["speaker_queue_peak_bytes"]=model["max_queued_bytes"];metrics["speaker_discarded_bytes"]=model["discarded_bytes"];metrics["speaker_coverage_gap"]=model["coverage_gap"];health[physical[track]!]=metrics};emit(health)

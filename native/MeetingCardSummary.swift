@@ -29,19 +29,17 @@ private struct MeetingSummaryFileStamp:Equatable {
 
 private struct MeetingSummarySignature:Equatable {
     let files:[MeetingSummaryFileStamp]
-    let voiceArchiveRevision:Int?
-    let enabledVoicePersonIDs:[String]
+    let voices:VoiceNameIndex?
 
-    init(_ meeting:CachedMeeting,voiceArchive:VoiceprintArchive?) {
+    init(_ meeting:CachedMeeting,voices:VoiceNameIndex?) {
         let names=meeting.tracks.sorted().map{meeting.directory.appendingPathComponent($0+"-transcript.jsonl")}
         let fixed=["meeting.json","session-names.json","speaker-reconciliation.json",SpeakerRefinementArtifact.filename,MeetingCoarseRefinement.filename,"coarse-refinement-preference.json"].map{meeting.directory.appendingPathComponent($0)}
         files=(names+fixed).map(MeetingSummaryFileStamp.init)
-        voiceArchiveRevision=voiceArchive?.revision
-        enabledVoicePersonIDs=(voiceArchive?.people.filter(\.enabled).map(\.id) ?? []).sorted()
+        self.voices=voices
     }
 }
 
-func meetingSummaryVoiceArchive()->VoiceprintArchive? {
+private func meetingSummaryVoiceStore()->VoiceprintArchiveStore {
     let info=Bundle.main.infoDictionary ?? [:]
     // Development and offline QA builds must stay inside their synthetic
     // namespace even when the real user's archive exists on the same Mac.
@@ -49,7 +47,43 @@ func meetingSummaryVoiceArchive()->VoiceprintArchive? {
     let base=RuntimeConfiguration.dataRoot()
     let folder=base.appendingPathComponent(developmentQA ? "DevelopmentQA/Voiceprints":"Voiceprints")
     let domain=developmentQA ? "synthetic_model_output":"consented_live_audio"
-    return try? VoiceprintArchiveStore(folder:folder,domain:domain).load()
+    return VoiceprintArchiveStore(folder:folder,domain:domain)
+}
+
+func meetingSummaryVoiceArchive()->VoiceprintArchive? {
+    try? meetingSummaryVoiceStore().load()
+}
+
+// A library refresh used to decode the whole voice bank once per meeting,
+// even when every transcript projection was cached. Only share validated
+// names, and invalidate on replacement, in-place updates or lost access.
+private final class MeetingSummaryVoices:@unchecked Sendable {
+    static let shared=MeetingSummaryVoices()
+    private struct Stamp:Equatable {
+        let file:URL,domain:String
+        let device:dev_t,inode:ino_t,bytes:off_t
+        let modified:Int,modifiedNS:Int,changed:Int,changedNS:Int
+        init?(_ store:VoiceprintArchiveStore) {
+            file=store.file;domain=store.domain
+            var info=stat(),parent=stat()
+            guard lstat(store.folder.path,&parent)==0,parent.st_mode & S_IFMT == S_IFDIR,
+                  lstat(store.file.path,&info)==0,info.st_mode & S_IFMT == S_IFREG,
+                  info.st_size>0,info.st_size<=Int64(voiceprintMaximumFileBytes),access(store.file.path,R_OK)==0 else{return nil}
+            device=info.st_dev;inode=info.st_ino;bytes=info.st_size
+            modified=info.st_mtimespec.tv_sec;modifiedNS=info.st_mtimespec.tv_nsec
+            changed=info.st_ctimespec.tv_sec;changedNS=info.st_ctimespec.tv_nsec
+        }
+    }
+    private let lock=NSLock()
+    private var cached:(Stamp,VoiceNameIndex)?
+    func read(_ store:VoiceprintArchiveStore,load:()throws->VoiceprintArchive?)->VoiceNameIndex? {
+        lock.lock();defer{lock.unlock()}
+        guard let before=Stamp(store) else{cached=nil;return nil}
+        if let cached,cached.0==before {return cached.1}
+        cached=nil
+        guard let archive=try? load(),Stamp(store)==before else{return nil}
+        let index=VoiceNameIndex(archive);cached=(before,index);return index
+    }
 }
 
 private final class MeetingSummaryCache:@unchecked Sendable {
@@ -70,14 +104,23 @@ private final class MeetingSummaryCache:@unchecked Sendable {
     }
 }
 
-/// Returns named speaker labels ordered by accumulated, overlap-deduplicated
-/// speech duration. Automatic names retain their visible origin marker.
-/// Unknown and unresolved overlap rows are intentionally omitted.
-/// The meeting library calls this from its background read job; file signatures
-/// keep card rendering from rescanning full transcripts on every table refresh.
-func meetingParticipantSummary(_ item:CachedMeeting,voiceArchive:VoiceprintArchive?=meetingSummaryVoiceArchive())->[String] {
+/// Speaker labels ordered by accumulated, overlap-deduplicated speech
+/// duration. Unmatched speakers retain their neutral number.
+func meetingParticipantSummary(_ item:CachedMeeting)->[String] {
+    autoreleasepool {
+        let store=meetingSummaryVoiceStore()
+        let voices=MeetingSummaryVoices.shared.read(store){try store.load()}
+        return meetingParticipantSummary(item,voices:voices)
+    }
+}
+
+func meetingParticipantSummary(_ item:CachedMeeting,voiceArchive:VoiceprintArchive?)->[String] {
+    meetingParticipantSummary(item,voices:voiceArchive.map(VoiceNameIndex.init))
+}
+
+private func meetingParticipantSummary(_ item:CachedMeeting,voices:VoiceNameIndex?)->[String] {
     let cacheID=item.directory.standardizedFileURL.path+"\u{001F}"+item.id
-    let signature=MeetingSummarySignature(item,voiceArchive:voiceArchive)
+    let signature=MeetingSummarySignature(item,voices:voices)
     if let cached=MeetingSummaryCache.shared.value(for:cacheID,signature:signature) {return cached}
     guard let events=try? item.events(),let metadata=try? item.metadata(),
           let session=metadata["session"] as? String,!session.isEmpty else {return []}
@@ -93,7 +136,7 @@ func meetingParticipantSummary(_ item:CachedMeeting,voiceArchive:VoiceprintArchi
     let namesFile=item.directory.appendingPathComponent("session-names.json")
     if let data=try? Data(contentsOf:namesFile) {try? names.restore(data,session:session,events:events,directory:item.directory)}
 
-    names.validateVoiceprintArchive(voiceArchive)
+    names.validateVoiceNameIndex(voices)
     var people:[MeetingSummaryIdentity:MeetingSummaryPerson]=[:]
     func add(identity:MeetingSummaryIdentity?,manualID:String?,manualName:String?,start:Double,end:Double,segment:String?=nil) {
         guard start.isFinite,end.isFinite,start>=0,end>start,end<1e8 else{return}
@@ -108,8 +151,8 @@ func meetingParticipantSummary(_ item:CachedMeeting,voiceArchive:VoiceprintArchi
             let title:String
             if let display {title=display.visibleValue}
             else if let suggestion=names.voiceSuggestion(for:canonical),suggestion.recognizedSupport==nil,
-                    let archive=voiceArchive,archive.revision==suggestion.archiveRevision,
-                    let person=archive.people.first(where:{$0.id==suggestion.personID && $0.enabled && $0.name==suggestion.name}) {title="可能是"+person.name}
+                    let voices,voices.revision==suggestion.archiveRevision,
+                    voices.names[suggestion.personID]==suggestion.name {title="可能是"+suggestion.name}
             else {title=names.displayLabel(speaker:canonical)}
             var person=people[normalized] ?? MeetingSummaryPerson(title:title)
             person.title=title;person.hasDisplayName = person.hasDisplayName || display != nil
@@ -202,7 +245,7 @@ func meetingParticipantSummary(_ item:CachedMeeting,voiceArchive:VoiceprintArchi
     let participantNames=ranked.map(\.0)
 
     // Avoid caching a half-read result while an active recording appends rows.
-    let afterRead=MeetingSummarySignature(item,voiceArchive:voiceArchive)
+    let afterRead=MeetingSummarySignature(item,voices:voices)
     if afterRead==signature {MeetingSummaryCache.shared.store(participantNames,for:cacheID,signature:signature)}
     return participantNames
 }
@@ -338,6 +381,21 @@ final class MeetingParticipantLabel:NSView {
     let revisedArchive=VoiceprintArchive(schema:1,partition:SpeakerEmbeddingBackend.partition,inputKind:"consented_live_audio",revision:2,
         people:[VoiceprintPerson(id:voicePersonID,name:"示例人",authorizedAt:"2026-10-14T00:00:00Z",enabled:true,samples:[])])
     guard !meetingParticipantSummary(item,voiceArchive:revisedArchive).contains("可能是示例人") else{throw Failure(code:"meeting_card_stale_voice_archive_revision_visible")}
+    // Use the same QA archive for several cards, replace it, then revoke
+    // access. A warm cache must not re-authorize a missing or disabled voice.
+    let cache=MeetingSummaryVoices(),store=VoiceprintArchiveStore(folder:folder,domain:enabledArchive.inputKind)
+    var loads=0
+    try JSONEncoder().encode(enabledArchive).write(to:store.file,options:.atomic)
+    for _ in 0..<3 {
+        let index=cache.read(store){loads+=1;return enabledArchive}
+        guard index?.names[voicePersonID]=="示例人" else{throw Failure(code:"meeting_summary_index_absent")}
+    }
+    guard loads==1 else{throw Failure(code:"meeting_summary_rereads_unchanged_bank")}
+    try JSONEncoder().encode(disabledArchive).write(to:store.file,options:.atomic)
+    let after=cache.read(store){loads+=1;return disabledArchive}
+    guard loads==2,after?.names.isEmpty==true else{throw Failure(code:"meeting_summary_missed_revocation")}
+    try FileManager.default.moveItem(at:store.file,to:folder.appendingPathComponent("replaced-bank.json"))
+    guard cache.read(store,load:{enabledArchive})==nil else{throw Failure(code:"meeting_summary_accepts_missing_bank")}
     let spanSupport=(0..<3).map{VoiceprintEvidenceRef(id:"suggested-\($0)",revision:1)}
     let recognized=VoiceprintRecommendation(personID:voicePersonID,name:"示例人",archiveRevision:1,evidenceCount:3,support:spanSupport,groupConsistent:false,recognizedSupport:spanSupport)
     guard names.reconcileAutoVoiceprint(key:suggestionKey,candidate:recognized) else{throw Failure(code:"meeting_card_span_setup")}

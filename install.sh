@@ -23,15 +23,27 @@ pythons() {
       /opt/homebrew/Caskroom/miniforge/base/bin /opt/homebrew/Caskroom/mambaforge/base/bin \
       $(ls -d /Library/Frameworks/Python.framework/Versions/3.*/bin 2>/dev/null | sort -rV) \
       /Library/Developer/CommandLineTools/usr/bin /Applications/Xcode.app/Contents/Developer/usr/bin; do
+    [ -d "$dir" ] || continue
     [ -x "$dir/python3" ] && echo "$dir/python3"
-    ls "$dir" 2>/dev/null | grep -E '^python3\.[0-9]+$' | sort -t. -k2 -rn | sed "s|^|$dir/|"
+    ls "$dir" 2>/dev/null | grep -E '^python3\.[0-9]+$' | sort -t. -k2 -rn | sed "s|^|$dir/|" || true
   done
 }
 ready() { "$1" -c 'import certifi, numpy' </dev/null >/dev/null 2>&1; }
 PYTHON=""
-for candidate in $(pythons); do ready "$candidate" && { PYTHON="$candidate"; break; }; done
+FIRST_PYTHON=""
+while IFS= read -r candidate; do
+  [ -n "$candidate" ] || continue
+  [ -n "$FIRST_PYTHON" ] || FIRST_PYTHON="$candidate"
+  if ready "$candidate"; then PYTHON="$candidate"; break; fi
+done < <(pythons)
+if [ "${1:-}" = --check ]; then
+  [ -n "$FIRST_PYTHON" ] || stop "请先从 https://www.python.org/downloads/macos/ 安装 Python 3。"
+  if [ -n "$PYTHON" ]; then say "这台 Mac 已具备在场运行环境。"; else say "已找到 Python 3，安装时还需要联网准备 certifi 和 numpy。"; fi
+  say "本地录音不用账号。实时转写使用百炼北京地域，按你的账户计费。"
+  exit 0
+fi
 if [ -z "$PYTHON" ]; then
-  PYTHON="$(pythons | head -n 1)"
+  PYTHON="$FIRST_PYTHON"
   [ -n "$PYTHON" ] || stop "这台 Mac 还没有 Python 3。任意版本都行：从 https://www.python.org/downloads/macos/ 下载安装，或运行 brew install python，然后重试。"
   say "给 $PYTHON 装在场要用的 certifi 和 numpy（只装到你自己的用户目录）…"
   # Homebrew's and uv's Pythons refuse plain pip installs (PEP 668); a user-directory install leaves theirs untouched.
@@ -82,12 +94,20 @@ xattr -dr com.apple.quarantine "$WORK/unpacked/在场.app" 2>/dev/null || true
 codesign --verify --deep --strict "-R=$REQUIREMENT" "$WORK/unpacked/在场.app" 2>/dev/null || stop "这份安装包的签名不对，没有安装。"
 
 pgrep -f "$APP/Contents/MacOS/MeetingAssistant" >/dev/null && stop "在场刚被打开了。退出后再装一次。"
+KEPT_ORIGINAL=no
 if [ -e "$APP" ]; then
   mkdir -p "$DATA"
   rm -rf "$DATA/previous-version.app"
   mv "$APP" "$DATA/previous-version.app"
+  KEPT_ORIGINAL=yes
 fi
-mv "$WORK/unpacked/在场.app" "$APP"
+if ! mv "$WORK/unpacked/在场.app" "$APP"; then
+  if [ -d "$DATA/previous-version.app" ] && [ ! -e "$APP" ] && [ "${KEPT_ORIGINAL:-}" = yes ]; then
+    mv "$DATA/previous-version.app" "$APP" || stop "请从 $DATA/previous-version.app 恢复原版。"
+  fi
+  stop "安装未完成，请检查磁盘空间和安装目录权限。"
+fi
 
 say "在场 $VERSION 装好了，在“$DEST”里。"
 echo "会议资料在 $DATA，安装和更新都不会动它。以后的新版本在场会自己下载，退出时换上。"
+echo "打开后可以先看示例会议，或点「先只录音」。需要转写时再连接百炼。"

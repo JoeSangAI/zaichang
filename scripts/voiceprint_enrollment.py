@@ -12,6 +12,7 @@ import os
 import tempfile
 import uuid
 from scripts.speaker_reconciliation import LocalExtractor, latest_events, key_token, sha, MODEL_SHA
+import audio_chunks
 PARTITION = 'campplus:' + MODEL_SHA + ':192'
 
 
@@ -40,8 +41,8 @@ def build_archive(directory, roster_names, root, *, confirmed=False):
         chunks = []
         for c in m['chunks']:
             path = directory/f'{track}-{c["index"]:06}.pcm'
-            if path.is_symlink(): raise ValueError('Unsafe audio')
-            chunks.append(path.read_bytes())
+            if path.is_symlink() or path.with_suffix('.flac').is_symlink(): raise ValueError('Unsafe audio')
+            chunks.append(audio_chunks.read_chunk(path))
         data = b''.join(chunks)
         if len(data) != m['written_bytes']: raise ValueError('Incomplete audio')
         audio[track] = np.frombuffer(data, dtype='<i2')

@@ -180,7 +180,7 @@ func speakerReviewChecks()->Int {
     checks+=3
 
     names.set(segment:"a2",name:"单句名")
-    check(names.renameSpeaker(key:keyA,name:"整组名") && names.name(segment:"a1")=="整组名" && names.name(segment:"a2")=="整组名","group rename applies across associated turns")
+    check(names.renameSpeaker(key:keyA,name:"整组名") && names.name(segment:"a1")=="整组名" && names.name(segment:"a2")=="单句名","group rename keeps a line the user gave to someone else")
     check(names.key(segment:"u1")==nil && names.name(segment:"u1")==nil,"group rename does not absorb unresolved parts from mixed context")
     names.undo()
     check(names.lastUndoSegmentIDs==["a1","a2"] && names.name(segment:"a1")=="同名" && names.name(segment:"a2")=="单句名","group rename undo restores per-turn overrides")

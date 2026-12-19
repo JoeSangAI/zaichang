@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import audio_chunks
 from runtime_config import DASHSCOPE_CHAT_URL, DASHSCOPE_HOST, model_for
 
 API_URL = DASHSCOPE_CHAT_URL
@@ -76,10 +77,50 @@ LOCK_NAME = ".coarse-audio-progress.lock"
 class CoarseAudioError(Exception):
     """Safe, stable error code suitable for the Swift caller."""
 
-    def __init__(self, code: str, diagnostic: Any = None):
+    def __init__(self, code: str, diagnostic: Any = None, *, provider_code: str | None = None):
         super().__init__(code)
         self.code = code
         self.diagnostic = diagnostic
+        # The provider's own short error code (e.g. data_inspection_failed),
+        # never its message: messages can echo request text.
+        self.provider_code = provider_code
+
+
+# HTTP statuses where the provider rejected this request's content, as
+# opposed to the key, quota or service. Only these skip one window.
+WINDOW_REJECTED_HTTP = {"provider_http_400"}
+_PROVIDER_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-]{0,63}")
+MAX_PROVIDER_ERROR_BYTES = 16_384
+
+
+# DashScope says an account is in arrears or out of balance with these codes (HTTP 400 "Arrearage" for
+# 百炼/千问). That is the account, not this window: never skip windows for it, stop and resume later.
+_ARREARAGE_MARKS = ("arrearage", "arrears", "overdue", "insufficientbalance", "insufficient_balance",
+                    "balancenotenough", "balance_not_enough", "insufficient_quota", "outstanding")
+
+
+def provider_in_arrears(provider_code: str | None) -> bool:
+    folded = (provider_code or "").casefold()
+    return bool(folded) and any(mark in folded for mark in _ARREARAGE_MARKS)
+
+
+def provider_error_code(body: bytes) -> str | None:
+    """The provider's machine-readable error code, or None. Never the message."""
+    try:
+        value = json.loads(body[:MAX_PROVIDER_ERROR_BYTES].decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(value, dict):
+        return None
+    candidates = []
+    error = value.get("error")
+    if isinstance(error, dict):
+        candidates += [error.get("code"), error.get("type")]
+    candidates.append(value.get("code"))
+    for candidate in candidates:
+        if isinstance(candidate, str) and _PROVIDER_CODE.fullmatch(candidate):
+            return candidate
+    return None
 
 
 # Limit model spend per meeting so retries cannot keep reserving funds indefinitely.
@@ -126,9 +167,11 @@ def _number(value: Any, code: str, *, minimum: float = 0.0) -> float:
 def _safe_pcm(path_value: Any, cache_dir: Path) -> Path:
     raw = _string(path_value, "invalid_pcm_path", maximum=4096)
     path = Path(raw)
+    if path.suffix == ".pcm" and not path.exists() and path.with_suffix(".flac").is_file():
+        path = path.with_suffix(".flac")  # sealed and compressed after the request was made
     try:
         cache_root = cache_dir.resolve(strict=True)
-        if path.suffix != ".pcm" or path.is_symlink() or not path.is_file():
+        if path.suffix not in {".pcm", ".flac"} or path.is_symlink() or not path.is_file():
             raise CoarseAudioError("invalid_pcm_path")
         resolved = path.resolve(strict=True)
         if not resolved.is_relative_to(cache_root):
@@ -159,8 +202,9 @@ def _parse_chunks(raw_chunks: Any, track_written: Any, cache_dir: Path) -> tuple
             raise CoarseAudioError("invalid_pcm_chunks")
         path = _safe_pcm(path_value, cache_dir)
         try:
-            size = path.stat().st_size
-        except OSError as exc:
+            # A sealed chunk may be lossless FLAC; its size is that of the PCM it holds.
+            size = path.stat().st_size if path.suffix == ".pcm" else audio_chunks.flac_pcm_bytes(path)
+        except (OSError, audio_chunks.AudioChunkError) as exc:
             raise CoarseAudioError("pcm_unavailable") from exc
         if explicit_bytes is not None:
             cap = int(_number(explicit_bytes, "invalid_written_bytes"))
@@ -355,6 +399,19 @@ def _read_pcm(chunks: tuple[PCMChunk, ...], start_byte: int, byte_count: int) ->
             continue
         take_count = min(remaining_to_read, chunk.byte_count - remaining_to_skip)
         count = take_count
+        if chunk.path.suffix == ".flac" or not chunk.path.exists():
+            try:
+                part = audio_chunks.read_chunk(chunk.path)[remaining_to_skip:remaining_to_skip + take_count]
+            except audio_chunks.AudioChunkError as exc:
+                raise CoarseAudioError("pcm_unavailable") from exc
+            if len(part) != take_count:
+                raise CoarseAudioError("pcm_short_read")
+            out.extend(part)
+            remaining_to_read -= take_count
+            remaining_to_skip = 0
+            if remaining_to_read == 0:
+                break
+            continue
         try:
             fd = os.open(chunk.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
@@ -726,7 +783,9 @@ def _save_ledger(path: Path, ledger: dict[str, Any]) -> None:
 
 
 def _set_progress(progress_path: Path, ledger: dict[str, Any], req: dict[str, Any],
-                  stage: str, completed: int, total: int, *, error: str | None = None) -> None:
+                  stage: str, completed: int, total: int, *, error: str | None = None,
+                  provider_code: str | None = None,
+                  skipped_windows: list[dict[str, Any]] | None = None) -> None:
     """Persist UI-safe progress without writing anything to stdout."""
     progress = {"run_id": req["run_id"], "session": req["session"],
                 "cache_id": req["cache_id"], "stage": stage,
@@ -734,6 +793,10 @@ def _set_progress(progress_path: Path, ledger: dict[str, Any], req: dict[str, An
                 "total": max(0, int(total)), "updated_at": time.time()}
     if error:
         progress["error"] = error
+    if provider_code:
+        progress["provider_error_code"] = provider_code
+    if skipped_windows:
+        progress["skipped_windows"] = [dict(row) for row in skipped_windows]
     if stage == "failed":
         previous = ledger.get("status", {})
         if isinstance(previous, dict):
@@ -809,8 +872,16 @@ def _http_call(key: str, wav_data: bytes | None, prompt: str, max_tokens: int,
     except CoarseAudioError:
         raise
     except urllib.error.HTTPError as exc:
-        # Never expose provider body; it can echo request data.
-        raise CoarseAudioError("provider_http_" + str(exc.code)) from exc
+        # Never expose provider body; it can echo request data. Keep only
+        # its validated error code.
+        try:
+            body = exc.read(MAX_PROVIDER_ERROR_BYTES + 1)
+        except (OSError, ValueError):
+            body = b""
+        provider_code = provider_error_code(body or b"")
+        if provider_in_arrears(provider_code):
+            raise CoarseAudioError("provider_arrearage", provider_code=provider_code) from exc
+        raise CoarseAudioError("provider_http_" + str(exc.code), provider_code=provider_code) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         if isinstance(reason, (TimeoutError, socket.timeout)):
@@ -864,11 +935,15 @@ def _http_call(key: str, wav_data: bytes | None, prompt: str, max_tokens: int,
         raise CoarseAudioError("provider_response_invalid") from exc
 
 
+_REJECTED_SPEAKER = "人物编号未通过核对，已保留原句和原归属"
+
+
 def _validate_model_result(result: dict[str, Any], target_units: list[dict[str, Any]],
-                           key_by_model: dict[str, Any]) -> list[dict[str, Any]]:
+                           key_by_model: dict[str, Any], *, isolate_bad_speakers=False) -> list[dict[str, Any]]:
     expected = {u["id"] for u in target_units}
     source_by_id = {u["id"]: u for u in target_units}
     returned: dict[str, dict[str, Any]] = {}
+    rejected = 0
     for item in result["units"]:
         if not isinstance(item, dict):
             raise CoarseAudioError("provider_units_invalid")
@@ -886,13 +961,47 @@ def _validate_model_result(result: dict[str, Any], target_units: list[dict[str, 
                 normalized["speaker_key"] = source_unit["speaker_key"]
         elif speaker_key is not None:
             if not isinstance(speaker_key, str) or speaker_key not in key_by_model:
-                raise CoarseAudioError("provider_speaker_key_invalid")
-            normalized["speaker_key"] = key_by_model[speaker_key]
+                if not isolate_bad_speakers:
+                    raise CoarseAudioError("provider_speaker_key_invalid")
+                # Reject the entire proposed change for this unit. A single
+                # invalid optional label must not lose the other valid rows.
+                rejected += 1
+                normalized.update(text=source_unit["text"], notes=_REJECTED_SPEAKER)
+            else:
+                normalized["speaker_key"] = key_by_model[speaker_key]
         normalized["original_text_sha256"] = source_unit["original_text_sha256"]
         returned[unit_id] = normalized
     if set(returned) != expected:
         raise CoarseAudioError("provider_unit_coverage_invalid")
+    if rejected and rejected == len(returned):
+        raise CoarseAudioError("provider_speaker_key_invalid")
     return [returned[u["id"]] for u in target_units]
+
+
+def _restore_repair_batch(saved, rows, key_by_model):
+    """Saved keys are local structured identities, never opaque provider labels."""
+    units = {row["id"]: row for row in rows}
+    converted, rejected = [], set()
+    for item in saved:
+        uid = item.get("unit_id") if isinstance(item, dict) else None
+        unit = units.get(uid) if isinstance(uid, str) else None
+        if unit is None or item.get("original_text_sha256") != unit["original_text_sha256"]:
+            raise CoarseAudioError("coverage_repair_cache_invalid")
+        entry = dict(item)
+        if entry.get("speaker_key") is not None:
+            key = _speaker_label(entry["speaker_key"], "coverage_repair_cache_invalid")
+            if key not in key_by_model or key_by_model[key] != entry["speaker_key"]:
+                raise CoarseAudioError("coverage_repair_cache_invalid")
+            entry["speaker_key"] = key
+        if entry.get("notes") == _REJECTED_SPEAKER:
+            rejected.add(uid)
+        converted.append(entry)
+    records = _validate_model_result({"units": converted}, rows, key_by_model)
+    for item in records:
+        if item["unit_id"] in rejected:
+            item.pop("speaker_key", None)
+            item.update(text=units[item["unit_id"]]["text"], notes=_REJECTED_SPEAKER)
+    return records
 
 
 def _semantic_prompt(req: dict[str, Any], result_by_id: dict[str, dict[str, Any]],
@@ -993,6 +1102,13 @@ def _semantic_speaker_pass(req: dict[str, Any], result_by_id: dict[str, dict[str
             continue
         cached = unit_cache.get(unit["id"])
         record = result_by_id[unit["id"]]
+        if record.get("notes") == _REJECTED_SPEAKER:
+            # This is an explicit rejection, not a missing optional label.
+            # A later user-requested speaker pass may revisit it without audio.
+            if req["allow_retry"]:
+                record.pop("notes", None)
+            else:
+                continue
         if (isinstance(cached, dict)
                 and cached.get("input_hash") == _semantic_unit_identity(req, unit, record)
                 and record.get("speaker_key") is None
@@ -1007,6 +1123,7 @@ def _semantic_speaker_pass(req: dict[str, Any], result_by_id: dict[str, dict[str
     targets = [unit for unit in req["units"]
                if not unit["manual"] and not unit["speaker_locked"]
                and unit["id"] not in restored
+               and result_by_id[unit["id"]].get("notes") != _REJECTED_SPEAKER
                and result_by_id[unit["id"]].get("speaker_key") is None]
     if not targets:
         if on_progress:
@@ -1263,7 +1380,7 @@ def _repair_coverage_batches(req: dict[str, Any], track: Track, wav_data: bytes,
         if isinstance(old, dict) and old.get("input_hash") == batch_hash:
             if old.get("status") == "complete" and isinstance(old.get("results"), list):
                 try:
-                    valid = _validate_model_result({"units": old["results"]}, rows, req["key_by_model"])
+                    valid = _restore_repair_batch(old["results"], rows, req["key_by_model"])
                     return valid
                 except CoarseAudioError:
                     # A bad cached receipt is not evidence of successful coverage.
@@ -1308,7 +1425,7 @@ def _repair_coverage_batches(req: dict[str, Any], track: Track, wav_data: bytes,
         try:
             model_result, usage = call(req["key"], wav_data, prompt, max_tokens,
                                        timeout=REQUEST_TIMEOUT_SECONDS)
-            normalized = _validate_model_result(model_result, rows, req["key_by_model"])
+            normalized = _validate_model_result(model_result, rows, req["key_by_model"], isolate_bad_speakers=True)
         except CoarseAudioError as exc:
             if exc.code == "provider_unit_coverage_invalid" and len(rows) > 1 and depth < MAX_COVERAGE_REPAIR_DEPTH:
                 midpoint = len(rows) // 2
@@ -1395,6 +1512,8 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
             if result.get("speaker_key") is not None and _speaker_label(result["speaker_key"], "invalid_speaker_key") not in req["key_by_model"]:
                 result.pop("speaker_key", None)
             if unit["speaker_locked"]:
+                if result.get("notes") == _REJECTED_SPEAKER:
+                    result.pop("notes", None)
                 result.pop("speaker_key", None)
                 if unit.get("speaker_key") is not None:
                     result["speaker_key"] = unit["speaker_key"]
@@ -1403,6 +1522,28 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
     planned_windows = sum(len(_segment_plan(track)) for track in req["tracks"]
                           if units_by_source.get(track.source_id))
     completed_windows = 0
+    # Windows the provider rejected: their units keep the original text.
+    skipped_windows: list[dict[str, Any]] = []
+    first_rejection: CoarseAudioError | None = None
+    skipped_unit_ids: set[str] = set()
+
+    def keep_original(units: list[dict[str, Any]]) -> None:
+        for unit in units:
+            result_by_id[unit["id"]] = {"unit_id": unit["id"],
+                                         "original_text_sha256": unit["original_text_sha256"],
+                                         "text": unit["text"],
+                                         **({"speaker_key": unit["speaker_key"]} if unit.get("speaker_key") else {})}
+
+    def note_skipped(track_id: str, start: float, end: float, error: str, provider_code: str | None,
+                     units: list[dict[str, Any]]) -> None:
+        row = {"source_id": track_id, "window_start": round(start, 3), "window_end": round(end, 3),
+               "units": len(units), "error": error}
+        if provider_code:
+            row["provider_code"] = provider_code
+        skipped_windows.append(row)
+        skipped_unit_ids.update(unit["id"] for unit in units)
+        keep_original(units)
+
     _set_progress(progress_path, ledger, req, "audio", 0, planned_windows)
     for track in req["tracks"]:
         source_units = units_by_source.get(track.source_id, [])
@@ -1511,6 +1652,13 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
                 completed_windows += 1
                 _set_progress(progress_path, ledger, req, "audio", completed_windows, planned_windows)
                 continue
+            if (old and old.get("status") == "rejected" and old.get("input_hash") == input_hash
+                    and not req["allow_retry"]):
+                note_skipped(track.source_id, window_start, window_end, old.get("error", "provider_rejected"),
+                             old.get("provider_code"), target_units)
+                completed_windows += 1
+                _set_progress(progress_path, ledger, req, "audio", completed_windows, planned_windows)
+                continue
             if old and old.get("status") == "reserved_unknown" and old.get("input_hash") == input_hash:
                 # The provider may have billed a request whose response was
                 # lost. Only an explicit user retry can send it again, and the
@@ -1534,8 +1682,27 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
             try:
                 model_result, usage = call(req["key"], wav_data, prompt, max_tokens,
                                            timeout=REQUEST_TIMEOUT_SECONDS)
-                normalized = _validate_model_result(model_result, target_units, req["key_by_model"])
+                normalized = _validate_model_result(model_result, target_units, req["key_by_model"], isolate_bad_speakers=True)
             except CoarseAudioError as exc:
+                if exc.code in WINDOW_REJECTED_HTTP:
+                    # The provider refused this window's request. Record only
+                    # the status and its code, keep the original text of the
+                    # window's sentences, and go on with the others.
+                    record = segment_records[segment_key]
+                    record.update(status="rejected", error=exc.code)
+                    if exc.provider_code:
+                        record["provider_code"] = exc.provider_code
+                    else:
+                        record.pop("provider_code", None)
+                    _save_ledger(progress_path, ledger)
+                    if first_rejection is None:
+                        first_rejection = exc
+                    note_skipped(track.source_id, window_start, window_end, exc.code, exc.provider_code,
+                                 target_units)
+                    completed_windows += 1
+                    _set_progress(progress_path, ledger, req, "audio", completed_windows, planned_windows,
+                                  skipped_windows=skipped_windows)
+                    continue
                 if exc.code == "provider_unit_coverage_invalid" and len(target_units) > 1:
                     parent = segment_records[segment_key]
                     parent["repair_calls"] = 0
@@ -1577,6 +1744,13 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
 
     if now() - start_time > WALL_TIMEOUT_SECONDS:
         raise CoarseAudioError("wall_timeout")
+    answered = {u["id"] for u in req["units"] if not u["manual"]} - skipped_unit_ids
+    if skipped_windows and not answered:
+        # Nothing was accepted: a systematic rejection, not one window's
+        # content. Fail as before rather than report an empty tidy-up.
+        rejection = first_rejection or CoarseAudioError(skipped_windows[0]["error"],
+                                                        provider_code=skipped_windows[0].get("provider_code"))
+        raise rejection
     expected_ids = {u["id"] for u in req["units"]}
     if set(result_by_id) != expected_ids:
         raise CoarseAudioError("unit_coverage_incomplete")
@@ -1600,6 +1774,10 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
     semantic_warning, semantic_called = _semantic_speaker_pass(
         req, result_by_id, ledger, progress_path, call, start_time, now,
         on_progress=update_speaker_progress)
+    rejected = sum(record.get("notes") == _REJECTED_SPEAKER for record in result_by_id.values())
+    if rejected:
+        semantic_warning = True
+        semantic_completed = max(0, semantic_completed - rejected)
     reserved = float(ledger["reserved_yuan"])
     results = [result_by_id[u["id"]] for u in req["units"]]
     response = {"ok": True, "schema": req["schema"], "method": req["method"],
@@ -1614,12 +1792,16 @@ def _process_locked(req: dict[str, Any], *, call: Callable[..., tuple[dict[str, 
         response["incomplete_audio"] = True
     if semantic_warning:
         response["warning"] = "semantic_assignment_incomplete"
-    partial = semantic_warning or req["incomplete_audio"]
+    if skipped_windows:
+        response["skipped_windows"] = [dict(row) for row in skipped_windows]
+    partial = semantic_warning or req["incomplete_audio"] or bool(skipped_windows)
     _set_progress(progress_path, ledger, req,
                   "partial" if partial else "complete",
                   semantic_total if not semantic_warning else semantic_completed, semantic_total,
                   error="semantic_assignment_incomplete" if semantic_warning else
-                  ("audio_incomplete" if req["incomplete_audio"] else None))
+                  ("audio_incomplete" if req["incomplete_audio"] else
+                   ("audio_windows_skipped" if skipped_windows else None)),
+                  skipped_windows=skipped_windows)
     return response
 
 
@@ -1636,7 +1818,7 @@ def _process(raw: dict[str, Any], *, call: Callable[..., tuple[dict[str, Any], d
                 ledger = _load_ledger(path, req["session"], req["cache_id"])
                 prior = ledger.get("status") if isinstance(ledger.get("status"), dict) else {}
                 _set_progress(path, ledger, req, "failed", prior.get("completed", 0),
-                              prior.get("total", 0), error=exc.code)
+                              prior.get("total", 0), error=exc.code, provider_code=exc.provider_code)
         except CoarseAudioError:
             pass
         raise

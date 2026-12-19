@@ -13,6 +13,7 @@ import os
 import resource
 import signal
 import subprocess
+import time
 from collections import defaultdict, deque
 from typing import Any, Awaitable, Callable
 
@@ -371,17 +372,21 @@ class CodexPool:
     async def start_thread(self, cwd: str, *, tools: bool = True, **options) -> dict:
         if self.closed:
             raise RuntimeErrorCode("runtime_closed")
+        waited = time.monotonic()
         if self._warming is not None:
             await asyncio.wait({self._warming})
+        waited = time.monotonic() - waited
         key = self._key(cwd, tools, options)
-        if self.spare and self.spare[0] == key and not self.spare[1].closed:
+        warm = bool(self.spare and self.spare[0] == key and not self.spare[1].closed)
+        if warm:
             _, member, result = self.spare
             self.spare = None
         else:
             member, result = await self._open(cwd, tools, options)
         self.members[result["thread"]["id"]] = member
         self._log("open", result["thread"]["id"])
-        return result
+        # For the caller's timing log only: whether a warm spare answered, and any wait for one being made.
+        return {**result, "pool": {"warm": warm, "waited_for_warming_seconds": round(waited, 2)}}
 
     async def warm(self, cwd: str, *, tools: bool = True, **options):
         """Hold one ready thread: its tools are loaded before anyone asks."""

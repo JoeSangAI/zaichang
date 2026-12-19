@@ -599,7 +599,12 @@ func interruptedTidyUpChecks(directory:URL)throws->[String] {
     }
     try check(InterruptedTidyUp.resumable(status:running,session:"s",finishedWindows:0) && !InterruptedTidyUp.resumable(status:running,session:"other",finishedWindows:0),
               "a_tidy_up_left_running_is_carried_on_for_its_own_meeting_only")
-    try check(["previous_attempt_unknown","timeout","provider_timeout","provider_connection_unavailable","provider_http_503"].allSatisfy{InterruptedTidyUp.resumable(status:status("failed",$0),session:"s",finishedWindows:0)},
+    try check(!InterruptedTidyUp.resumable(status:status("failed","previous_attempt_unknown"),session:"s",finishedWindows:2) &&
+              InterruptedTidyUp.hasUncertainAudio(["segments":["a":["status":"complete"],"b":["status":"reserved_unknown"]]]) &&
+              InterruptedTidyUp.hasUncertainAudio(["segments":["a":["status":"split","repair_batches":["b":["status":"reserved_unknown"]]]]]) &&
+              !InterruptedTidyUp.hasUncertainAudio(["segments":["a":["status":"complete"]]]),
+              "uncertain_billed_window_and_partial_repairs_cannot_be_replayed_automatically")
+    try check(["timeout","provider_timeout","provider_connection_unavailable","provider_http_503"].allSatisfy{InterruptedTidyUp.resumable(status:status("failed",$0),session:"s",finishedWindows:0)},
               "a_tidy_up_stopped_by_the_line_or_the_app_is_carried_on")
     try check(!InterruptedTidyUp.resumable(status:status("cancelled"),session:"s",finishedWindows:0) && !InterruptedTidyUp.resumable(status:status("complete"),session:"s",finishedWindows:0) &&
               !InterruptedTidyUp.resumable(status:status("partial"),session:"s",finishedWindows:0) &&
@@ -667,8 +672,8 @@ func interruptedTidyUpChecks(directory:URL)throws->[String] {
     guard let request=first.take(5) else{throw Failure(code:"interrupted_tidy_up_was_not_carried_on_at_launch")}
     checks.append("launch_carries_on_the_tidy_up_that_was_left_running")
     let statusFile=left.folder.appendingPathComponent(InterruptedTidyUp.statusFile)
-    try check(request.request["cache_dir"] as? String==left.folder.path && request.request["session"] as? String==left.session && request.request["allow_retry"] as? Bool==true &&
-              (request.request["units"] as? [[String:Any]])?.count==2,"it_asks_again_for_that_whole_meeting_as_the_retry_button_would")
+    try check(request.request["cache_dir"] as? String==left.folder.path && request.request["session"] as? String==left.session && request.request["allow_retry"] as? Bool==false &&
+              (request.request["units"] as? [[String:Any]])?.count==2,"resume_keeps_the_complete_input_without_manual_resend_permission")
     try check(settle(first.view){object(statusFile)["automatic_resumes"] as? Int==1} && object(statusFile)["state"] as? String=="running","the_try_is_counted_in_the_saved_status")
     try check(first.take(0.3)==nil && first.view.savedCoarseJobs.count==1,"one_meeting_at_a_time")
     guard let units=request.request["units"] as? [[String:Any]] else{throw Failure(code:"interrupted_tidy_up_request_shape")}

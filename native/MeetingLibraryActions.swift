@@ -84,6 +84,8 @@ extension Delegate:NSMenuDelegate {
         let confirmed=deletionConfirmationOverride?(item) ?? true
         guard confirmed,!meetingDeletionBusy,libraryManagement?.busy != true,item.id != currentCacheID || canDeleteCurrentMeeting else{return}
         cancelSpeakerRefinement(cacheID:item.id);historyReader?.cancelSpeakerRefinement(cacheID:item.id)
+        if deferredVoice.running?.cacheID==item.id {deferredVoice.cancel()}
+        deferredVoice.pending.removeValue(forKey:item.id);deferredVoice.contextRefreshIDs.remove(item.id)
         meetingDeletionBusy=true;deletingCacheID=item.id;libraryJob.cancel();pendingLibraryOpen=nil;libraryOpenJob.cancel();librarySearchJob.cancel();libraryFilterWork?.cancel()
         let document=historyReader?.currentCacheID==item.id ? historyReader!:(currentCacheID==item.id ? self:nil)
         document?.meetingDocumentGeneration &+= 1;document?.inlinePopover?.close();document?.speakerReviewWindow?.close();document?.meetingTitleField.isEditable=false

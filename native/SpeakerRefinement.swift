@@ -172,7 +172,7 @@ enum SpeakerRefinement {
                 guard chunk["index"] as? Int==index,chunk["start_sample"] as? Int==cursor/2,
                       let count=chunk["bytes"] as? Int,count>=0,count<=320000,count%2==0 else{throw Failure(code:"refinement_audio_invalid")}
                 let file=directory.appendingPathComponent(source+String(format:"-%06d.pcm",index))
-                let pcm=try read(file,limit:320000)
+                let pcm=try MeetingAudioChunkFile.readChecked(file,code:"refinement_file_invalid")
                 guard pcm.count==count else{throw Failure(code:"refinement_source_changed")}
                 if let hash=chunk["sha256"] as? String {guard MeetingSpeakerReconciliation.hash(pcm)==hash else{throw Failure(code:"refinement_source_changed")}}
                 else {

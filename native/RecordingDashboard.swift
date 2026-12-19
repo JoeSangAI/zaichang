@@ -42,9 +42,9 @@ final class CoarseProcessingStatusView:NSStackView {
         if active {
             let text:String
             switch stage {
-            case "audio":text="正在整理暂停前的文字"
-            case "speakers":text="正在整理暂停前的发言人"
-            default:text="正在准备暂停前内容"
+            case "audio":text="正在整理已录文字"
+            case "speakers":text="正在核对发言人"
+            default:text="正在准备已录内容"
             }
             statusLabel.stringValue=text+(isRecording ? " · 录音可继续":"")
             configureIndicator(progress)
@@ -374,13 +374,15 @@ extension Delegate {
         let startText=startDate.map{MeetingLibraryDate.label($0)+" 开始"} ?? "新会议"
         let eyebrowStatus:String
         if phase.phase == .recording {eyebrowStatus=current ? "仅录音":"实时转写"}
-        else if owner.hasPendingTranscriptionWork {eyebrowStatus="正在补齐已录文字"}
+        else if hasPendingTranscriptionWork {eyebrowStatus="正在补齐已录文字"}
         else if isHistoryReader || currentCacheID != nil && [.stopped,.ended,.failed].contains(phase.phase) {
             eyebrowStatus=current ? "仅录音 · 未转写":cachedTranscriptionComplete ? "录音与文字已保存":"转写尚未完成"
         } else {eyebrowStatus=current ? "仅录音":"实时转写"}
         meetingEyebrow?.stringValue=startText+" · "+eyebrowStatus
         let progressView=(recordingModeHint?.superview?.subviews.first{$0.identifier==NSUserInterfaceItemIdentifier("recording-coarse-progress")} as? CoarseProcessingStatusView)
-        progressView?.show(owner.coarseProcessingProgress,summary:owner.coarseProcessingSummary,isRecording:owner.phase.phase == .recording,fallbackRunning:owner.hasRunningCoarseRefinement)
+        // History can be open while another conversation is being captured.
+        // Display the progress of the document on screen, not the live owner's.
+        progressView?.show(coarseProcessingProgress,summary:coarseProcessingSummary,isRecording:phase.phase == .recording,fallbackRunning:hasRunningCoarseRefinement)
         if phase.error==nil && !microphoneSignalAlertVisible {
             let mode=current ? "仅录音":"录音并转写"
             var text="准备就绪 · "+(localOnlyMode ? "仅录音":"录音并转写")
@@ -409,7 +411,7 @@ extension Delegate {
             }
             if [.paused,.stopped].contains(phase.phase),!current {
                 let prefix=phase.phase == .paused ? "录音已暂停":"录音已保存"
-                if let message=speakerRefinementMessage,owner.coarseProcessingSummary==nil {text=prefix+" · "+message}
+                if let message=speakerRefinementMessage,coarseProcessingSummary==nil {text=prefix+" · "+message}
             }
             heading.stringValue=text
             heading.font = .systemFont(ofSize:11,weight:.regular)
@@ -447,6 +449,28 @@ extension Delegate {
         recordingTimeLabel?.stringValue=startPrompt ? "开始录音":phase.time
         recordingTimeLabel?.font=startPrompt ? .systemFont(ofSize:14,weight:.semibold):.monospacedDigitSystemFont(ofSize:16,weight:.semibold)
         recordingTimeLabel?.textColor=owner.phase.phase == .paused ? NSColor.white.withAlphaComponent(0.8):.white
+        if let incoming=owner.callLaunch?.incoming {
+            let active=incoming.session != nil && !incoming.stopping
+            let label=incoming.stopping ? "正在保存新通话":active ? "停止新通话录音":"取消新通话录音"
+            heading.isHidden=false
+            heading.stringValue=incoming.stopping ? "新通话正在保存":active ? "新通话录音中":"新通话尚未收音"
+            let blocked=owner.callLaunch?.saveBlocked==true
+            recordingTimeLabel?.stringValue=blocked ? "上一场未保存":"上一场保存中"
+            recordingTimeLabel?.font = .systemFont(ofSize:13,weight:.semibold)
+            recordingModeChip?.isHidden=true;switcher.isEnabled=false
+            recordingLiveDot?.show(active ? .live:.idle)
+            action.title=label;action.isHidden=false;action.isEnabled = !incoming.stopping
+            action.attributedTitle=NSAttributedString(string:label,attributes:[.foregroundColor:NSColor.white])
+            action.setAccessibilityLabel(label);action.toolTip=label
+            action.image=NSImage(systemSymbolName:active ? "stop.fill":"xmark",accessibilityDescription:label)
+            (action as? RecordingPrimaryButton)?.brandedRecordGlyph=false
+            (action as? RecordingPrimaryButton)?.resumeStyle=false
+            newButton?.isEnabled=blocked && !owner.newMeetingRequested
+            if blocked {
+                newButton?.title="重试保存"
+                newButton?.toolTip="重新保存上一场，继续当前通话的录音"
+            }
+        }
         recordingActionCaption?.stringValue=action.title
         refreshAudioLevels()
         if phase.phase == .recording && audioLevelTimer==nil && !previewRenderOnly {

@@ -329,6 +329,45 @@ class CoarseAudioTests(unittest.TestCase):
         self.assertEqual(coarse._process(request, call=recovered)["attempted_calls"], 0)
         self.assertEqual(len(calls), initial_calls + 1)
 
+    def test_mixed_invalid_speaker_preserves_original_and_does_not_replay_audio(self):
+        payload = self.request()
+        payload["request"]["units"][1]["manual"] = False
+        proposal, usage = self.result()
+        proposal["units"].append({"unit_id": "u2", "speaker_key": "invented", "text": "wrong"})
+        attempts = []
+
+        def call(*args, **kwargs):
+            attempts.append(1)
+            self.assertEqual(len(attempts), 1)
+            return proposal, usage
+
+        for run in ("pause", "finish"):
+            payload["request"]["run_id"] = run
+            answer = coarse._process(payload, call=call)
+            self.assertEqual(answer["warning"], "semantic_assignment_incomplete")
+            self.assertEqual(answer["records"][0]["speaker_key"], "p2")
+            preserved = answer["records"][1]
+            self.assertEqual(preserved["text"], payload["request"]["units"][1]["text"])
+            self.assertNotIn("speaker_key", preserved)
+            self.assertEqual(preserved["notes"], coarse._REJECTED_SPEAKER)
+            self.assertFalse(answer["semantic_attempted"])
+        self.assertEqual(len(attempts), 1)
+        self.assertNotIn("invented", (self.cache / coarse.PROGRESS_NAME).read_text())
+        self.assertNotIn("wrong", (self.cache / coarse.PROGRESS_NAME).read_text())
+
+    def test_repair_resume_validates_saved_structured_keys_locally(self):
+        req = coarse._parse_request(self.request())
+        rows = req["units"][:1]
+        structured = {"track": "mic", "cluster": 1}
+        key = coarse._speaker_label(structured, "test")
+        roster = {key: structured}
+        model = {"units": [dict(unit_id="u1", speaker_key=key, text=rows[0]["text"])]}
+        saved = coarse._validate_model_result(model, rows, roster)
+        self.assertEqual(coarse._restore_repair_batch(saved, rows, roster), saved)
+        for bad in (dict(saved[0], speaker_key="invented"), dict(saved[0], original_text_sha256="stale")):
+            with self.assertRaises(coarse.CoarseAudioError):
+                coarse._restore_repair_batch([bad], rows, roster)
+
     def test_invalid_model_coverage_or_new_person_key_is_rejected(self):
         for model_result in [
             {"units": []},
@@ -1121,6 +1160,168 @@ class CoarseAudioTests(unittest.TestCase):
         self.assertEqual([len(batch) for batch in calls], [coarse.MAX_SEMANTIC_TARGETS, 1, 1])
         self.assertEqual(sum(row.get("speaker_key") == "p2" for row in second["records"]), len(units))
         self.assertEqual(entries["batch-0000"]["status"], "complete")
+
+
+    # --- A window the provider rejects is skipped; the rest of the meeting is tidied.
+
+    def _rejection_request(self, count=3):
+        units = [{"id": f"u{i}", "source_id": f"app-{i:016x}-g1",
+                  "text": f"第{i}句原文。", "start": 0.0, "end": 1.0,
+                  "speaker_key": "p1", "speaker_locked": True} for i in range(count)]
+        request = self.request(units=units)
+        request["request"]["audio_tracks"] = [
+            {"source_id": u["source_id"], "origin_seconds": 0,
+             "chunks": [str(self.pcm)], "written_bytes": self.pcm.stat().st_size}
+            for u in units]
+        return request
+
+    @staticmethod
+    def _target_ids(prompt):
+        return json.loads(prompt.split("target_ids=", 1)[1].split("\n", 1)[0])
+
+    def test_http_error_keeps_only_validated_provider_code_never_body(self):
+        import urllib.error
+        secret = "会议里的私密原话"
+        bodies = [
+            (json.dumps({"error": {"code": "data_inspection_failed", "message": secret,
+                                   "type": "data_inspection_failed"}}, ensure_ascii=False), "data_inspection_failed"),
+            (json.dumps({"code": "InvalidParameter", "message": secret}, ensure_ascii=False), "InvalidParameter"),
+            (json.dumps({"error": {"code": secret, "message": secret}}, ensure_ascii=False), None),
+            (json.dumps({"error": {"code": "x" * 200}}), None),
+            ("<html>" + secret + "</html>", None),
+            ("", None),
+        ]
+        for body, expected in bodies:
+            opener = Mock()
+            opener.open.side_effect = urllib.error.HTTPError(
+                coarse.API_URL, 400, "Bad Request", {}, io.BytesIO(body.encode("utf-8")))
+            with self.assertRaises(coarse.CoarseAudioError) as caught:
+                coarse._http_call("synthetic-key", b"wave", "prompt", 8192, opener=opener)
+            error = caught.exception
+            self.assertEqual(error.code, "provider_http_400")
+            self.assertEqual(error.provider_code, expected)
+            self.assertIsNone(error.diagnostic)
+            self.assertNotIn(secret, str(error))
+            self.assertNotIn(secret, repr(vars(error)))
+
+    def test_rejected_window_is_skipped_others_complete_and_reason_is_saved(self):
+        request = self._rejection_request()
+        calls = []
+
+        def provider(_key, _audio, prompt, _max_tokens, **_kwargs):
+            ids = self._target_ids(prompt)
+            calls.append(ids)
+            if ids == ["u1"]:
+                raise coarse.CoarseAudioError("provider_http_400", provider_code="data_inspection_failed")
+            return {"units": [{"unit_id": uid, "text": f"第{uid[1:]}句原文。"} for uid in ids]}, {}
+
+        result = coarse._process(request, call=provider)
+        self.assertEqual(sorted(map(tuple, calls)), [("u0",), ("u1",), ("u2",)])
+        texts = {row["unit_id"]: row["text"] for row in result["records"]}
+        self.assertEqual(texts, {"u0": "第0句原文。", "u1": "第1句原文。", "u2": "第2句原文。"})
+        self.assertEqual(len(result["records"]), 3)
+        self.assertEqual(result["skipped_windows"], [{
+            "source_id": f"app-{1:016x}-g1", "window_start": 0.0, "window_end": 1.0,
+            "units": 1, "error": "provider_http_400", "provider_code": "data_inspection_failed"}])
+        saved = json.loads((self.cache / coarse.PROGRESS_NAME).read_text())
+        self.assertEqual(saved["status"]["stage"], "partial")
+        self.assertEqual(saved["status"]["error"], "audio_windows_skipped")
+        self.assertEqual(saved["status"]["skipped_windows"], result["skipped_windows"])
+        rejected = [s for s in saved["segments"].values() if s["status"] == "rejected"]
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["error"], "provider_http_400")
+        self.assertEqual(rejected[0]["provider_code"], "data_inspection_failed")
+        self.assertEqual(rejected[0]["results"], [])
+        # A skipped sentence is not cached as refined, so a retry can still send it.
+        self.assertNotIn("u1", saved["unit_results"])
+        self.assertEqual(sum(s["status"] == "complete" for s in saved["segments"].values()), 2)
+
+    def test_rejected_window_is_not_resent_automatically_only_on_user_retry(self):
+        request = self._rejection_request()
+        calls = []
+
+        def provider(_key, _audio, prompt, _max_tokens, **_kwargs):
+            ids = self._target_ids(prompt)
+            calls.append(ids)
+            if ids == ["u1"]:
+                raise coarse.CoarseAudioError("provider_http_400", provider_code="data_inspection_failed")
+            return {"units": [{"unit_id": uid, "text": "整理后。"} for uid in ids]}, {}
+
+        coarse._process(request, call=provider)
+        self.assertEqual(len(calls), 3)
+        again = coarse._process(request, call=provider)
+        self.assertEqual(len(calls), 3)  # nothing resent, completed windows reused
+        self.assertEqual(again["attempted_calls"], 0)
+        self.assertEqual(again["skipped_windows"][0]["provider_code"], "data_inspection_failed")
+        request["request"]["trigger"] = "manual_retry"
+
+        def accepted(_key, _audio, prompt, _max_tokens, **_kwargs):
+            ids = self._target_ids(prompt)
+            calls.append(ids)
+            return {"units": [{"unit_id": uid, "text": "整理后。"} for uid in ids]}, {}
+
+        retried = coarse._process(request, call=accepted)
+        self.assertEqual(calls[3:], [["u1"]])
+        self.assertNotIn("skipped_windows", retried)
+        saved = json.loads((self.cache / coarse.PROGRESS_NAME).read_text())
+        self.assertEqual(saved["status"]["stage"], "complete")
+        self.assertNotIn("skipped_windows", saved["status"])
+        self.assertFalse(any(s["status"] == "rejected" for s in saved["segments"].values()))
+
+    def test_account_in_arrears_stops_instead_of_skipping_windows(self):
+        import urllib.error
+        # DashScope answers an account in arrears with HTTP 400 code "Arrearage": not this window's fault.
+        opener = Mock()
+        opener.open.side_effect = urllib.error.HTTPError(coarse.API_URL, 400, "Bad Request", {}, io.BytesIO(
+            json.dumps({"code": "Arrearage", "message": "Access denied, please make sure your account is in good standing."}).encode()))
+        with self.assertRaises(coarse.CoarseAudioError) as caught:
+            coarse._http_call("synthetic-key", b"wave", "prompt", 8192, opener=opener)
+        self.assertEqual((caught.exception.code, caught.exception.provider_code), ("provider_arrearage", "Arrearage"))
+        self.assertNotIn(caught.exception.code, coarse.WINDOW_REJECTED_HTTP)
+        for code in ("Arrearage", "account_overdue", "InsufficientBalance"):
+            self.assertTrue(coarse.provider_in_arrears(code), code)
+        for code in (None, "", "InvalidParameter", "data_inspection_failed", "Throttling", "QuotaExceeded"):
+            self.assertFalse(coarse.provider_in_arrears(code), code)
+
+        request = self._rejection_request(count=2)
+        def provider(*_args, **_kwargs):
+            raise coarse.CoarseAudioError("provider_arrearage", provider_code="Arrearage")
+        with self.assertRaises(coarse.CoarseAudioError):
+            coarse._process(request, call=provider)
+        saved = json.loads((self.cache / coarse.PROGRESS_NAME).read_text())
+        self.assertEqual(saved["status"]["error"], "provider_arrearage")
+        self.assertFalse(any(s["status"] == "rejected" for s in saved["segments"].values()))
+
+    def test_every_window_rejected_fails_with_provider_code(self):
+        request = self._rejection_request(count=2)
+
+        def provider(*_args, **_kwargs):
+            raise coarse.CoarseAudioError("provider_http_400", provider_code="InvalidParameter")
+
+        with self.assertRaises(coarse.CoarseAudioError) as caught:
+            coarse._process(request, call=provider)
+        self.assertEqual(caught.exception.code, "provider_http_400")
+        saved = json.loads((self.cache / coarse.PROGRESS_NAME).read_text())
+        self.assertEqual(saved["status"]["stage"], "failed")
+        self.assertEqual(saved["status"]["error"], "provider_http_400")
+        self.assertEqual(saved["status"]["provider_error_code"], "InvalidParameter")
+
+    def test_other_provider_errors_still_stop_the_tidy_up(self):
+        for code in ("provider_http_401", "provider_http_429", "provider_http_500"):
+            with self.subTest(code=code):
+                for item in self.cache.iterdir():
+                    if item.name != self.pcm.name:
+                        item.unlink()
+                request = self._rejection_request()
+
+                def provider(_key, _audio, prompt, _max_tokens, **_kwargs):
+                    ids = self._target_ids(prompt)
+                    if ids == ["u1"]:
+                        raise coarse.CoarseAudioError(code)
+                    return {"units": [{"unit_id": uid, "text": "整理后。"} for uid in ids]}, {}
+
+                with self.assertRaisesRegex(coarse.CoarseAudioError, code):
+                    coarse._process(request, call=provider)
 
 
 if __name__ == "__main__":

@@ -605,7 +605,7 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
     }
 
     // Only promise memory that is actually on; new installs start with learning off.
-    private var cardsIdleHint:String {VoiceprintLearningPolicy().isEnabled ? "先听一段，再确认或填名字。确认后会记住声音，下次自动认出。":"先听一段，再确认或填名字。名字只用于本场；要记住声音，到“声音记忆”开启学习。"}
+    private var cardsIdleHint:String {VoiceprintLearningPolicy().isEnabled ? "听一句，填上名字，下次自动认出。":"听一句，填上名字。"}
     /// While saved-voice recognition runs, say so on the cards: naming someone now
     /// cancels that run. Re-checked each second until the job is no longer running.
     private func updateCardsActivity() {
@@ -704,25 +704,8 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
               let person=value.people.first(where:{$0.key==key}) else{return}
         let name=nameField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !name.isEmpty,name.count<=80,!name.unicodeScalars.contains(where:{CharacterSet.controlCharacters.contains($0)}),name != owner.naming.name(speaker:key) else{return}
-        let candidate=owner.voiceprintRecommendation(for:key)
-        if candidate != nil,owner.naming.values.contains(where:{row in owner.naming.key(segment:row.key).map{person.keys.contains($0)}==true && row.value != name}) {
-            scopeLabel.stringValue="这组已有不同的人工姓名，请在“更多更正”中逐段核对。";return
-        }
         let previous=owner.naming,joined=existingPerson(named:name).map{$0.key != person.key} ?? false
-        guard owner.naming.renameSpeaker(keys:person.keys,name:name) else{return}
-        owner.cancelPendingVoiceprintMemory()
-        // Keep per-source identity keys intact. A grouped rename must not enroll
-        // mixed-source audio as one voiceprint sample.
-        if person.keys.count==1 {
-            if let candidate,!candidate.groupConsistent {
-                // Confirming the displayed group name must not turn unmatched
-                // audio into a trusted voice sample.
-                if VoiceprintLearningPolicy().isEnabled {
-                    let ids=Set(owner.naming.segmentIDs(for:key))
-                    owner.naming.attachConfirmation(segmentIDs:candidate.support.map(\.id).filter{ids.contains($0)},name:name,learn:true)
-                }
-            } else {owner.rememberManualVoiceprint(key:key,name:name)}
-        }
+        guard owner.confirmVoice(key,name:name) != nil else{return}
         let scope=person.keys.count>1 ? "\(person.keys.count)个本场声音分组、":""
         persistMutation(owner,previous:previous,preferred:key,success:joined ? "已合并到本场「\(name)」：\(person.entries.count) 轮发言。":"已保存姓名：本场\(scope)「\(person.title)」的 \(person.entries.count) 轮发言。",failure:"姓名未保存；已恢复原姓名，输入内容保留，可重试。",preserveDraft:true)
     }
@@ -730,16 +713,10 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
         guard let owner,!persistenceInFlight,!selectedPartIDs.isEmpty,selectedTurnIDs.count==1,renameButton.isEnabled else{return}
         let ids=selectedPartIDs,name=nameField.stringValue.trimmingCharacters(in:.whitespacesAndNewlines),previous=owner.naming
         let learn=VoiceprintLearningPolicy().isEnabled
-        if let person=existingPerson(named:name),owner.naming.assignBatch(segmentIDs:ids,to:person.key,humanConfirmed:true) {
-            // Join the existing person instead of labelling a loose sentence.
-            if owner.naming.name(speaker:person.key)==nil {owner.naming.renameSpeaker(keys:person.keys,name:name)}
-            owner.naming.attachConfirmation(segmentIDs:ids,name:name,learn:learn)
-            owner.cancelPendingVoiceprintMemory()
-            persistMutation(owner,previous:previous,preferred:person.key,success:"已归入「"+name+"」；仅修改所选发言。",failure:"归属未保存；已恢复原归属，可重试。",preserveDraft:true)
-            return
-        }
-        guard owner.naming.confirmSegments(ids,name:name,learn:learn) else{return}
-        persistMutation(owner,previous:previous,preferred:selectedChoiceKey,success:"已保存「"+name+"」；仅修改所选发言。",failure:"姓名未保存；已恢复原姓名，输入内容保留，可重试。",preserveDraft:true)
+        let joined=existingPerson(named:name)
+        guard owner.naming.nameLines(ids,name:name,learn:learn) else{return}
+        owner.cancelPendingVoiceprintMemory()
+        persistMutation(owner,previous:previous,preferred:joined?.key ?? selectedChoiceKey,success:(joined == nil ? "已保存「":"已归入「")+name+"」；仅修改所选发言。",failure:"姓名未保存；已恢复原姓名，输入内容保留，可重试。",preserveDraft:true)
     }
 
     func stopPreview() {
@@ -970,12 +947,12 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
         button.toolTip=button.isEnabled ? "试听这一段（仅本机播放）":"录音时试听会被麦克风录进去；暂停后可以听"
         return button
     }
-    private func quote(_ entry:SpeakerReviewEntry,id:String,note:String?)->NSView {
+    private func quote(_ entry:SpeakerReviewEntry,id:String)->NSView {
         let box=SpeakerCardBox(fill:true)
         let text=NSTextField(wrappingLabelWithString:"“"+entryText(entry)+"”");text.font = .systemFont(ofSize:15);text.textColor=MeetingVisualStyle.ink;text.maximumNumberOfLines=3
         text.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
         let at=owner?.transcriptTimeHeading(entry.start) ?? TranscriptTimeline.timestamp(entry.start)
-        let meta=NSTextField(labelWithString:[at,durationText(max(1,Int((entry.end-entry.start).rounded()))),note].compactMap{$0}.joined(separator:" · "))
+        let meta=NSTextField(labelWithString:[at,durationText(max(1,Int((entry.end-entry.start).rounded())))].joined(separator:" · "))
         meta.font = .monospacedDigitSystemFont(ofSize:12,weight:.regular);meta.textColor=MeetingVisualStyle.muted
         let words=NSStackView(views:[text,meta]);words.orientation = .vertical;words.alignment = .leading;words.spacing=2
         let row=NSStackView(views:[playButton(id,size:34){[weak self] in self?.play(entry,id:id)},words]);row.orientation = .horizontal;row.alignment = .top;row.spacing=12
@@ -988,17 +965,18 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
         let shownName:String?={if case .suggested(let name,_)=kind {return name};return nil}()
         let label=owner?.naming.displayLabel(speaker:person.key) ?? "发言人"
         let title=NSTextField(labelWithString:shownName ?? label);title.font = .systemFont(ofSize:16,weight:.semibold);title.textColor=MeetingVisualStyle.ink
-        let badge:SpeakerChip={
-            if case .suggested(_,let origin)=kind {return SpeakerChip(text:origin == .semantic ? "按自我介绍认出":"声音认出",tone:.quiet)}
-            return SpeakerChip(text:"还不知道是谁",tone:.attention)
+        // "发言人 1" already says nobody knows who this is; only a guess needs its reason.
+        let badge:SpeakerChip?={
+            guard case .suggested(_,let origin)=kind else{return nil}
+            return SpeakerChip(text:origin == .semantic ? "按自我介绍认出":"声音认出",tone:.quiet)
         }()
         let meta=NSTextField(labelWithString:"\(person.entries.count) 轮 · 共 \(durationText(spokenSeconds(person.entries)))");meta.font = .monospacedDigitSystemFont(ofSize:12,weight:.regular);meta.textColor=MeetingVisualStyle.muted
-        let nameLine=NSStackView(views:[title,badge]);nameLine.orientation = .horizontal;nameLine.spacing=8;nameLine.alignment = .centerY
+        let nameLine=NSStackView(views:[title,badge].compactMap{$0});nameLine.orientation = .horizontal;nameLine.spacing=8;nameLine.alignment = .centerY
         let words=NSStackView(views:[nameLine,meta]);words.orientation = .vertical;words.alignment = .leading;words.spacing=2
-        let more=SpeakerLinkButton(title:"在原文里看这 \(person.entries.count) 轮",target:self,action:#selector(openDetailFromCard(_:)));more.identifier=NSUserInterfaceItemIdentifier(id)
+        let more=SpeakerLinkButton(title:"看原文",target:self,action:#selector(openDetailFromCard(_:)));more.identifier=NSUserInterfaceItemIdentifier(id)
         let head=NSStackView(views:[avatar(person.key,name:shownName,diameter:36),words,NSView(),more]);head.orientation = .horizontal;head.spacing=12;head.alignment = .centerY
         card.stack.addArrangedSubview(head)
-        if let entry=representative(person.entries) {card.stack.addArrangedSubview(quote(entry,id:id,note:person.entries.count>1 ? "本场说得最长的一段":nil))}
+        if let entry=representative(person.entries) {card.stack.addArrangedSubview(quote(entry,id:id))}
         if case .suggested(let name,_)=kind,!cardNamingOpen.contains(id) {
             let yes=SpeakerPillButton(title:"是\(name)",primary:true){[weak self] in self?.confirm(person,name:name)}
             let no=SpeakerPillButton(title:"不是，是…",primary:false){[weak self] in self?.rejectSuggestion(person)}
@@ -1011,8 +989,7 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
     }
     private func namingRow(_ person:SpeakerReviewPerson,candidate:String?,people:[SpeakerReviewPerson],renaming current:String?=nil)->NSView {
         let id=personID(person.key)
-        let prompt=NSTextField(labelWithString:current==nil ? "这是谁？":"改成");prompt.font = .systemFont(ofSize:13);prompt.textColor=MeetingVisualStyle.muted
-        let field=SpeakerNameField(string:cardDrafts[id] ?? current ?? "");field.placeholderString="输入姓名";field.setAccessibilityLabel("这位发言人的姓名")
+        let field=SpeakerNameField(string:cardDrafts[id] ?? current ?? "");field.placeholderString=current==nil ? "这是谁？":"改成";field.setAccessibilityLabel("这位发言人的姓名")
         if cardFocusRequest==id {cardFocusField=field}
         // An empty field is no draft: it must never hide the current name.
         field.onChange={[weak self] text in self?.cardDrafts[id]=text.isEmpty ? nil:text}
@@ -1022,10 +999,10 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
         }
         let save=SpeakerPillButton(title:"确认",primary:true){[weak self,weak field] in self?.confirm(person,name:field?.stringValue ?? "")}
         field.onSubmit={[weak self,weak field] in self?.confirm(person,name:field?.stringValue ?? "")}
-        let entry=NSStackView(views:[prompt,field,save]);entry.orientation = .horizontal;entry.spacing=10;entry.alignment = .centerY
+        let entry=NSStackView(views:[field,save]);entry.orientation = .horizontal;entry.spacing=10;entry.alignment = .centerY
         field.setContentHuggingPriority(.defaultLow,for:.horizontal)
         var choices:[(String,String)]=[]
-        if let candidate {choices.append((candidate+" · 声音像",candidate))}
+        if let candidate {choices.append((candidate+"？",candidate))}
         // Fixing a spelling offers no other people: one stray click would merge two.
         if current==nil {
             for other in people where other.key != person.key {
@@ -1033,17 +1010,8 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
             }
         }
         let suggestions=NSStackView();suggestions.orientation = .horizontal;suggestions.spacing=6;suggestions.alignment = .centerY
-        let hint=NSTextField(labelWithString:choices.isEmpty ? "":"可能是");hint.font = .systemFont(ofSize:12);hint.textColor=MeetingVisualStyle.muted
-        if !choices.isEmpty {suggestions.addArrangedSubview(hint)}
         for (title,name) in choices.prefix(3) {suggestions.addArrangedSubview(SpeakerPillButton(title:title,primary:false,small:true){[weak self] in self?.confirm(person,name:name)})}
-        let others=people.filter{$0.key != person.key}
-        if !others.isEmpty {
-            let merge=SpeakerPillButton(title:"合并到别人…",primary:false,small:true){}
-            merge.handler={[weak self,weak merge] in guard let self,let merge else{return};self.showMergeMenu(person,others:others,from:merge)}
-            suggestions.addArrangedSubview(merge)
-        }
-        let note=NSTextField(labelWithString:current==nil && VoiceprintLearningPolicy().isEnabled ? "确认后会记住这个声音，以后自动认出。":"这个人本场的发言都会改，后面说的也一样。");note.font = .systemFont(ofSize:12);note.textColor=MeetingVisualStyle.muted
-        let column=NSStackView(views:[entry,suggestions,note]);column.orientation = .vertical;column.alignment = .leading;column.spacing=8
+        let column=NSStackView(views:[entry,suggestions]);column.orientation = .vertical;column.alignment = .leading;column.spacing=8
         entry.widthAnchor.constraint(equalTo:column.widthAnchor).isActive=true
         if suggestions.arrangedSubviews.isEmpty {suggestions.isHidden=true}
         return column
@@ -1149,22 +1117,6 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
         cardNamingOpen.insert(personID(person.key))
         rejectVoice()
         rebuildCards()
-    }
-    private func showMergeMenu(_ person:SpeakerReviewPerson,others:[SpeakerReviewPerson],from view:NSView) {
-        let menu=NSMenu()
-        for other in others {
-            let title=(owner?.naming.displayName(speaker:other.key)?.value ?? owner?.naming.displayLabel(speaker:other.key) ?? "发言人")+" · \(other.entries.count) 轮"
-            let item=NSMenuItem(title:title,action:#selector(mergeFromMenu(_:)),keyEquivalent:"");item.target=self
-            item.representedObject=[personID(person.key),personID(other.key)];menu.addItem(item)
-        }
-        menu.popUp(positioning:nil,at:NSPoint(x:0,y:view.bounds.height+4),in:view)
-    }
-    @objc private func mergeFromMenu(_ sender:NSMenuItem) {
-        guard let ids=sender.representedObject as? [String],ids.count==2,let value=index,
-              let source=value.people.first(where:{personID($0.key)==ids[0]}),let target=value.people.first(where:{personID($0.key)==ids[1]}) else{return}
-        endCardEditing()
-        guard focus(.person(source.key),entry:nil) else {cardsChanged();return}
-        mergePersonGroup(to:target.key)
     }
     private func showAssignMenu(_ entry:SpeakerReviewEntry,people:[SpeakerReviewPerson],from view:NSView) {
         let menu=NSMenu()
@@ -1640,7 +1592,7 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
         undoCorrection()
         let restoreDeadline=Date().addingTimeInterval(2)
         while persistenceInFlight && Date()<restoreDeadline {try await Task.sleep(nanoseconds:10_000_000)}
-        guard !persistenceInFlight,owner.naming.name(speaker:key)==nil,owner.naming.autoNameIsSuppressed(key) else{throw Failure(code:"voice_unified_confirmation_undo")}
+        guard !persistenceInFlight,owner.naming.name(speaker:key)==nil,owner.naming.displayName(speaker:key)?.origin == .voiceprint else{throw Failure(code:"voice_unified_confirmation_undo")}
         owner.naming=automaticNames;owner.voiceprintService=service;refresh(preferred:key)
         rejectVoice()
         guard owner.naming.displayName(speaker:key)==nil,owner.naming.autoNameIsSuppressed(key),recommendationRow?.isHidden==true else{throw Failure(code:"voice_revoke_button")}
@@ -1699,7 +1651,7 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
             undoCorrection()
             let undoDeadline=Date().addingTimeInterval(2)
             while persistenceInFlight && Date()<undoDeadline {try await Task.sleep(nanoseconds:10_000_000)}
-            guard !persistenceInFlight,owner.naming.name(speaker:key)==nil,owner.naming.autoNameIsSuppressed(key),nameField.stringValue.isEmpty,!renameButton.isEnabled else{throw Failure(code:"partial_voice_confirmation_undo")}
+            guard !persistenceInFlight,owner.naming.name(speaker:key)==nil,owner.naming.displayName(speaker:key)==nil,nameField.stringValue==candidate.name,renameButton.isEnabled else{throw Failure(code:"partial_voice_confirmation_undo")}
         }
         owner.naming=previousNames;owner.persistSessionNames()
         window.close()

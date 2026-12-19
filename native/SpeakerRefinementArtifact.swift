@@ -99,6 +99,16 @@ enum SpeakerRefinementArtifact {
               (chunkTrack.map{isMeetingAudioTrack($0)} ?? false) else{throw SpeakerRefinementArtifactError.invalidPath}
         guard name.count<=128 else{throw SpeakerRefinementArtifactError.invalidPath}
         let file=directory.appendingPathComponent(name,isDirectory:false)
+        if chunkMatch != nil,!FileManager.default.fileExists(atPath:file.path),!isSymlinkEntry(file) {
+            // A sealed chunk may now be stored as lossless FLAC; its PCM bytes are compared.
+            let flac=MeetingAudioChunkFile.flacURL(file)
+            guard FileManager.default.fileExists(atPath:flac.path) || isSymlinkEntry(flac) else{return nil}
+            let values=try flac.resourceValues(forKeys:[.isSymbolicLinkKey,.isRegularFileKey])
+            guard values.isSymbolicLink != true,values.isRegularFile==true else{throw SpeakerRefinementArtifactError.invalidPath}
+            let data=try MeetingAudioChunkFile.read(file,limit:max(limit,MeetingAudioChunkFile.sealedBytes))
+            guard data.count<=limit else{throw SpeakerRefinementArtifactError.fileTooLarge}
+            return data
+        }
         guard FileManager.default.fileExists(atPath:file.path) || isSymlinkEntry(file) else{return nil}
         let values=try file.resourceValues(forKeys:[.isSymbolicLinkKey,.isRegularFileKey,.fileSizeKey])
         guard values.isSymbolicLink != true,values.isRegularFile==true else{throw SpeakerRefinementArtifactError.invalidPath}

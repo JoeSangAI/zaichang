@@ -77,12 +77,9 @@ enum SavedVoiceRecognition {
                   abs(row.sample.vector.reduce(0,{$0+$1*$1})-1)<0.001 else{throw Failure(code:"saved_voice_result_invalid")}
         }
     }
+    /// A recording chunk's first bytes, from its PCM or lossless FLAC file.
     static func readPrefix(_ file:URL,bytes:Int)throws->Data {
-        let attrs=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
-        guard attrs.isRegularFile==true,attrs.isSymbolicLink != true,(attrs.fileSize ?? 0)>=bytes else{throw Failure(code:"saved_voice_audio_missing")}
-        let handle=try FileHandle(forReadingFrom:file);defer{try? handle.close()}
-        let data=try handle.read(upToCount:bytes) ?? Data()
-        guard data.count==bytes else{throw Failure(code:"saved_voice_audio_missing")};return data
+        try MeetingAudioChunkFile.readPrefix(file,bytes:bytes,code:"saved_voice_audio_missing")
     }
     static func run(_ request:SavedVoiceRecognitionRequest,extract:([Float])throws->[Double])throws->SavedVoiceRecognitionResult {
         let directory=try folder(request)

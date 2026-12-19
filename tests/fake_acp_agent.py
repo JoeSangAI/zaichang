@@ -84,6 +84,7 @@ async def prompt(ident, params):
         update(session, {"sessionUpdate": "tool_call", "toolCallId": call_id, "title": tool,
                          "_meta": {"claudeCode": {"toolName": f"mcp__{server}__{tool}"}}})
         result = await sessions[session][server].call("tools/call", {"name": tool, "arguments": json.loads(arguments)})
+        update(session, {"sessionUpdate": "tool_call_update", "toolCallId": call_id, "status": "completed"})
         say(session, "tool said " + json.dumps(result, ensure_ascii=False))
     elif text.startswith("WAIT"):
         say(session, "waiting")

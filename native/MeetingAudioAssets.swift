@@ -134,6 +134,18 @@ final class MeetingAudioAssetsStore {
         if let destination {try safe(destination);guard !exists(destination),fm.createFile(atPath:destination.path,contents:nil,attributes:[.posixPermissions:0o600]) else{throw Failure(code:"audio_asset_collision")};output=try FileHandle(forWritingTo:destination);try output?.write(contentsOf:Self.wavHeader(plan.bytes))}
         defer{try? output?.close()}
         for chunk in plan.chunks {
+            // A sealed chunk stored as lossless FLAC is decoded and checked against the same digest.
+            if let stored=MeetingAudioChunkFile.storedURL(chunk.url),stored.pathExtension=="flac" {
+                try safe(stored,directory:false)
+                let before=try fm.attributesOfItem(atPath:stored.path)
+                let data=try MeetingAudioChunkFile.readChecked(chunk.url,code:"audio_asset_source_invalid")
+                guard data.count==chunk.bytes else{throw Failure(code:"audio_asset_source_invalid")}
+                guard Self.digest(data)==chunk.hash else{throw Failure(code:"audio_asset_hash_mismatch")}
+                try output?.write(contentsOf:data)
+                let after=try fm.attributesOfItem(atPath:stored.path)
+                guard before[.systemFileNumber] as? NSNumber==after[.systemFileNumber] as? NSNumber,before[.modificationDate] as? Date==after[.modificationDate] as? Date else{throw Failure(code:"audio_asset_source_changed")}
+                continue
+            }
             try safe(chunk.url,directory:false)
             let before=try fm.attributesOfItem(atPath:chunk.url.path)
             guard (before[.size] as? NSNumber)?.intValue==chunk.bytes else{throw Failure(code:"audio_asset_source_invalid")}

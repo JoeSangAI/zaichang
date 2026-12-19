@@ -98,11 +98,48 @@ func sessionCacheMayNeedRecovery(at directory:URL)->Bool {
         if value["ended"] as? Bool != true || written != declared || (value["offered_bytes"] as? Int ?? written)>written {return true}
         for (index,chunk) in chunks.enumerated() {
             guard let bytes=chunk["bytes"] as? Int else{return true}
+            // Stat only: this gate runs for every chunk on each library refresh.
+            // A FLAC chunk is written only after its decoded PCM matched this
+            // manifest entry, so its presence stands for `bytes`.
             let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index))
-            guard let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,size==bytes else{return true}
+            if let size=try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize {if size != bytes {return true}}
+            else if !MeetingAudioChunkFile.regularFile(MeetingAudioChunkFile.flacURL(file)) {return true}
         }
     }
     return false
+}
+
+/// A meeting whose manifest already records a fault is refused by recovery
+/// on every library refresh, but only after every earlier track's audio is
+/// read and hashed. While nothing in its folder changes (names, identities,
+/// sizes, times) the answer cannot change, so it is remembered for this run.
+final class SessionCacheKnownFaults {
+    static let shared=SessionCacheKnownFaults()
+    private let lock=NSLock()
+    private var faults:[String:String]=[:]
+    private var scans=0
+    /// Full verifications started in this process (for offline checks).
+    var fullScans:Int {lock.lock();defer{lock.unlock()};return scans}
+    func isKnown(_ directory:URL,fingerprint:String?)->Bool {
+        guard let fingerprint else{return false}
+        lock.lock();defer{lock.unlock()};return faults[directory.standardizedFileURL.path]==fingerprint
+    }
+    func beginScan(_ directory:URL) {lock.lock();faults[directory.standardizedFileURL.path]=nil;scans+=1;lock.unlock()}
+    func remember(_ directory:URL,fingerprint:String?) {
+        guard let fingerprint else{return}
+        lock.lock();faults[directory.standardizedFileURL.path]=fingerprint;lock.unlock()
+    }
+    /// Every entry except the diagnostic this check itself writes. nil if any entry cannot be read.
+    static func fingerprint(_ directory:URL)->String? {
+        guard let names=try? FileManager.default.contentsOfDirectory(atPath:directory.path) else{return nil}
+        var rows:[String]=[]
+        for name in names.sorted() where name != "journal-recovery-diagnostic.json" {
+            var info=stat()
+            guard lstat(directory.appendingPathComponent(name).path,&info)==0 else{return nil}
+            rows.append("\(name)/\(info.st_mode)/\(info.st_dev)/\(info.st_ino)/\(info.st_size)/\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)/\(info.st_ctimespec.tv_sec).\(info.st_ctimespec.tv_nsec)")
+        }
+        return SHA256.hash(data:Data(rows.joined(separator:"\n").utf8)).map{String(format:"%02x",$0)}.joined()
+    }
 }
 
 /// Re-publish a completed recovery after process restart, including when its
@@ -155,11 +192,15 @@ func recoverInterruptedSessionCache(at directory:URL)throws->SessionCacheRecover
     let lease=try SessionCacheWriterLease.acquire(directory:directory)
     defer {lease.release()}
     do {
+    // Taken under the writer lease, before anything is read.
+    let fingerprint=SessionCacheKnownFaults.fingerprint(directory)
+    if SessionCacheKnownFaults.shared.isKnown(directory,fingerprint:fingerprint) {throw Failure(code:"cache_recovery_existing_fault")}
+    SessionCacheKnownFaults.shared.beginScan(directory)
     let tracks=try meetingAudioTracks(in:directory,transcriptOnly:false)
     guard !tracks.isEmpty,tracks.count<=66 else{throw Failure(code:"cache_recovery_tracks_invalid")}
     let sessionFiles=try FileManager.default.contentsOfDirectory(atPath:directory.path)
     let knownPCMTracks=Set(sessionFiles.compactMap{name->String? in
-        guard let range=name.range(of:"-[0-9]{6}\\.pcm$",options:.regularExpression) else{return nil}
+        guard let range=name.range(of:MeetingAudioChunkFile.suffixPattern,options:.regularExpression) else{return nil}
         let track=String(name[..<range.lowerBound]);return isMeetingAudioTrack(track) ? track:nil
     })
     guard knownPCMTracks.isSubset(of:Set(tracks)) else{throw Failure(code:"cache_recovery_unowned_track_audio")}
@@ -184,7 +225,7 @@ func recoverInterruptedSessionCache(at directory:URL)throws->SessionCacheRecover
             throw Failure(code:"cache_recovery_manifest_invalid")
         }
         let error=value["error"] as? String
-        guard error==nil || error=="cache_unclean_shutdown" else{throw Failure(code:"cache_recovery_existing_fault")}
+        guard error==nil || error=="cache_unclean_shutdown" else{SessionCacheKnownFaults.shared.remember(directory,fingerprint:fingerprint);throw Failure(code:"cache_recovery_existing_fault")}
         guard value["audio_cleaned"] as? Bool != true else{throw Failure(code:"cache_recovery_audio_retired")}
         var verified:[[String:Any]]=[];var offset=0;var tailBytes=0
         for (index,entry) in entries.enumerated() {
@@ -192,9 +233,14 @@ func recoverInterruptedSessionCache(at directory:URL)throws->SessionCacheRecover
                   declared>=0,declared%2==0,declared<=320000,
                   (entry["start_sample"] as? Int ?? offset/2)==offset/2 else{throw Failure(code:"cache_recovery_chunk_index_invalid")}
             let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index))
-            let attrs=try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
-            guard attrs.isRegularFile==true,attrs.isSymbolicLink != true,let size=attrs.fileSize,size>=declared,size<=320000 else{throw Failure(code:"cache_recovery_chunk_size_invalid")}
-            let data=try Data(contentsOf:file,options:.mappedIfSafe)
+            // A sealed chunk may be stored as FLAC; sizes and digests are of its PCM.
+            guard let stored=MeetingAudioChunkFile.storedURL(file) else{throw Failure(code:"cache_recovery_chunk_size_invalid")}
+            let attrs=try stored.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+            guard attrs.isRegularFile==true,attrs.isSymbolicLink != true else{throw Failure(code:"cache_recovery_chunk_size_invalid")}
+            if stored.pathExtension=="flac",entry["sha256"]==nil {throw Failure(code:"cache_recovery_unsealed_middle_chunk")}
+            let size=try MeetingAudioChunkFile.byteCount(file)
+            guard size>=declared,size<=320000 else{throw Failure(code:"cache_recovery_chunk_size_invalid")}
+            let data=try MeetingAudioChunkFile.read(file)
             guard data.count==size,data.count%2==0 else{throw Failure(code:"cache_recovery_pcm_alignment_invalid")}
             let hasDigest=entry["sha256"] as? String
             if let hasDigest {
@@ -207,7 +253,7 @@ func recoverInterruptedSessionCache(at directory:URL)throws->SessionCacheRecover
         }
         let names=try FileManager.default.contentsOfDirectory(atPath:directory.path)
         let indexed=Set(entries.indices.map{track+String(format:"-%06d.pcm",$0)})
-        let owned=Set(names.filter{$0.range(of:"^"+NSRegularExpression.escapedPattern(for:track)+"-[0-9]{6}\\.pcm$",options:.regularExpression) != nil})
+        let owned=Set(names.filter{$0.range(of:"^"+NSRegularExpression.escapedPattern(for:track)+MeetingAudioChunkFile.suffixPattern,options:.regularExpression) != nil}.compactMap{MeetingAudioChunkFile.logicalName($0)})
         guard owned==indexed else{throw Failure(code:"cache_recovery_orphan_chunk")}
         guard offset>=written,offset%2==0 else{throw Failure(code:"cache_recovery_written_bytes_mismatch")}
         let offered=value["offered_bytes"] as? Int ?? written
@@ -284,6 +330,16 @@ func recoverInterruptedSessionCache(at directory:URL)throws->SessionCacheRecover
 func markSessionCacheRecoveryDiagnostic(directory:URL,state:String,code:String?)throws {
     let path=directory.appendingPathComponent("journal-recovery-diagnostic.json")
     let value:[String:Any]=["schema":1,"cache_id":directory.lastPathComponent,"state":state,"code":code.map{$0 as Any} ?? NSNull(),"updated_at":Date().timeIntervalSince1970,"audio_files_preserved":true,"gapless_capture_verified":false,"transcription_started":false,"transcript_modified":false]
+    // The same verdict again leaves the file alone; only its time would change.
+    var info=stat()
+    if lstat(path.path,&info)==0,(info.st_mode & S_IFMT)==S_IFREG,(info.st_mode & 0o777)==0o600,info.st_size<=16*1024,
+       let old=(try? Data(contentsOf:path)).flatMap({try? JSONSerialization.jsonObject(with:$0) as? [String:Any]}) {
+        var previous=old,current=value
+        previous.removeValue(forKey:"updated_at");current.removeValue(forKey:"updated_at")
+        if old["updated_at"] is Double,
+           let a=try? JSONSerialization.data(withJSONObject:previous,options:[.sortedKeys]),
+           let b=try? JSONSerialization.data(withJSONObject:current,options:[.sortedKeys]),a==b {return}
+    }
     let data=try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]);try data.write(to:path,options:.atomic);try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:path.path)
 }
 
@@ -309,6 +365,7 @@ final class RecordingJournal {
     private var origin:Double?;private var chunks:[[String:Any]]=[];private var handle:FileHandle?;private var chunkIndex=0;private var chunkCount=0
     private var asrCommit=0;private var modelCommit=0;private var transcriptChecked=false;private var archived=false;private var audioCleaned=false
     private var recoveryInfo:[String:Any]?
+    private var decodedChunk:(Int,Data)?
     private let freeSpace:()->Int64;private let beforeWrite:(()->Void)?
     private var lastSpaceCheck = -Double.infinity;private var bytesSinceSpaceCheck=0
     init(directory:URL,track:String,maxBytes:Int=512*1024*1024,freeSpace:(()->Int64)?=nil,alignCaptureTime:Bool=false,beforeWrite:(()->Void)?=nil)throws {
@@ -358,7 +415,7 @@ final class RecordingJournal {
         var offset=0
         for entry in stored {
             guard let index=entry["index"] as? Int,index==chunks.count,let count=entry["bytes"] as? Int,count>=0,count%2==0,count<=chunkBytes else{throw Failure(code:"cache_manifest_invalid")}
-            let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index));let data=try Data(contentsOf:file)
+            let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index));let data=try MeetingAudioChunkFile.read(file)
             guard data.count>=count else{throw Failure(code:"cache_audio_truncated")}
             if let hash=entry["sha256"] as? String {guard data.count==count,digest(data)==hash else{throw Failure(code:"cache_audio_integrity")}}
             // Unsealed tail may contain writes newer than the last manifest. Keep
@@ -366,7 +423,7 @@ final class RecordingJournal {
             let usable=min(chunkBytes,data.count-data.count%2);var recovered=entry;recovered["bytes"]=usable;chunks.append(recovered);offset+=usable
         }
         let indexed=Set(chunks.indices.map{track+String(format:"-%06d.pcm",$0)})
-        let owned=try FileManager.default.contentsOfDirectory(atPath:directory.path).filter{$0.range(of:"^"+track+"-[0-9]{6}\\.pcm$",options:.regularExpression) != nil}
+        let owned=try FileManager.default.contentsOfDirectory(atPath:directory.path).filter{$0.range(of:"^"+track+MeetingAudioChunkFile.suffixPattern,options:.regularExpression) != nil}.compactMap{MeetingAudioChunkFile.logicalName($0)}
         if !Set(owned).subtracting(indexed).isEmpty {error="cache_unindexed_audio_retained"}
         written=offset;offered=max(offset,value["offered_bytes"] as? Int ?? offset);ended=true
         if value["ended"] as? Bool != true,error==nil {error="cache_unclean_shutdown"}
@@ -409,7 +466,7 @@ final class RecordingJournal {
         while position<input.count {
             if handle==nil {
                 let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",chunkIndex))
-                guard !FileManager.default.fileExists(atPath:file.path) else{throw Failure(code:"cache_chunk_collision")}
+                guard !FileManager.default.fileExists(atPath:file.path),!FileManager.default.fileExists(atPath:MeetingAudioChunkFile.flacURL(file).path) else{throw Failure(code:"cache_chunk_collision")}
                 guard FileManager.default.createFile(atPath:file.path,contents:nil,attributes:[.posixPermissions:0o600]) else{throw Failure(code:"cache_create_failed")}
                 handle=try FileHandle(forWritingTo:file);chunkCount=0
                 lock.lock();chunks.append(["index":chunkIndex,"start_sample":written/2,"bytes":0]);lock.unlock();try saveManifest()
@@ -423,7 +480,40 @@ final class RecordingJournal {
         guard let fileHandle=handle else{return};try fileHandle.synchronize();try fileHandle.close();handle=nil
         let data=try Data(contentsOf:directory.appendingPathComponent(track+String(format:"-%06d.pcm",chunkIndex)))
         lock.lock();chunks[chunkIndex]["sha256"]=digest(data);lock.unlock();try saveManifest();chunkIndex+=1;chunkCount=0
+        scheduleCompression()
     }
+    // Sealed full chunks become FLAC on a separate background queue, never the
+    // writer queue: capture never waits for compression. Only chunks whose
+    // digest is already in the saved manifest are touched, and only by the
+    // process that owns this journal as its writer.
+    private static let compressionQueue=DispatchQueue(label:"meeting.record-journal.flac",qos:.background)
+    /// Off for journals that only read or repair an existing session.
+    var compressesSealedChunks=true
+    private var compressionScheduled=false
+    private var compressedThrough=0
+    private func scheduleCompression() {
+        lock.lock();guard compressesSealedChunks,!compressionScheduled else{lock.unlock();return};compressionScheduled=true;lock.unlock()
+        Self.compressionQueue.async {[self] in
+            lock.lock();compressionScheduled=false
+            let sealed=chunks.enumerated().filter{$0.offset>=compressedThrough && ($0.element["bytes"] as? Int)==chunkBytes}.compactMap{item->(Int,String)? in (item.element["sha256"] as? String).map{(item.offset,$0)}}
+            lock.unlock()
+            var next:Int?
+            for (index,hash) in sealed {
+                let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index))
+                do {try MeetingAudioChunkFile.compress(file,expectedBytes:chunkBytes,expectedSHA256:hash);if next==nil || next==index {next=index+1}}
+                catch {
+                    // The PCM stays as it is; a later run or the migration tool retries.
+                    NSLog("zaichang-audio: chunk %@ kept as PCM (%@)",file.lastPathComponent,(error as? Failure)?.code ?? "compress_failed")
+                    if next==nil {next=index}
+                }
+            }
+            lock.lock();if let next {compressedThrough=max(compressedThrough,next)};lock.unlock()
+        }
+    }
+    /// Wait for compression of chunks sealed so far. Only for the end of a
+    /// recording or a test: pause and teardown deadlines use wait(), which never
+    /// waits for compression.
+    func waitForCompression() {queue.sync{};Self.compressionQueue.sync{}}
     func finish(){lock.lock();guard !closing else{lock.unlock();return};closing=true;queue.async{[self] in do {try sealChunk();lock.lock();ended=true;lock.unlock();try saveManifest()}catch{setError("cache_finish_failed");lock.lock();ended=true;lock.unlock()}};lock.unlock()}
     func wait(){queue.sync{};transcriptQueue.sync{};queue.sync{do {try saveManifest()}catch{setProcessingError("cache_checkpoint_write_failed")}}}
     func setError(_ code:String){lock.lock();if error==nil || error=="cache_unclean_shutdown" {error=code};lock.unlock()}
@@ -445,7 +535,15 @@ final class RecordingJournal {
         guard !audioCleaned else{throw Failure(code:"cache_audio_already_archived")};guard cursor>=0,cursor%2==0,cursor<=available else{throw Failure(code:"cache_cursor_invalid")}
         guard cursor<available,let base=base else{return nil}
         let index=cursor/chunkBytes;let offset=cursor%chunkBytes;let count=min(limit,available-cursor,chunkBytes-offset)
-        let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index));let input=try FileHandle(forReadingFrom:file);defer{try? input.close()};try input.seek(toOffset:UInt64(offset));let data=try input.read(upToCount:count) ?? Data()
+        let file=directory.appendingPathComponent(track+String(format:"-%06d.pcm",index))
+        let data:Data
+        if MeetingAudioChunkFile.isCompressed(file) {
+            // Readers walk a chunk in small packets; decode each FLAC chunk once.
+            lock.lock();let cached=decodedChunk;lock.unlock()
+            let whole:Data
+            if let cached,cached.0==index {whole=cached.1} else {whole=try MeetingAudioChunkFile.read(file);lock.lock();decodedChunk=(index,whole);lock.unlock()}
+            data=offset+count<=whole.count ? Data(whole[whole.startIndex+offset..<whole.startIndex+offset+count]):Data()
+        } else {data=try MeetingAudioChunkFile.read(file,offset:offset,count:count)}
         guard data.count==count else{throw Failure(code:"cache_audio_short_read")};return(data,base+Double(cursor)/32000)
     }
     func commit(_ consumer:String,cursor:Int)throws {guard ["asr","model"].contains(consumer),cursor>=0,cursor%2==0,cursor<=bytes() else{throw Failure(code:"cache_cursor_invalid")}
@@ -535,7 +633,7 @@ final class RecordingJournal {
     // An earlier archive may already own a recoverable retirement receipt.
     // Keep newly appended PCM in place rather than overwrite that receipt.
     if protection?["state"] as? String=="trashed" {return false}
-    let names=files.filter{name in tracks.contains(where:{name.hasPrefix($0+"-")}) && name.range(of:"^(mic(?:-g[1-9][0-9]{0,2})?|remote(?:-g[1-9][0-9]{0,2})?|app-[a-f0-9]{16}(?:-g[1-9][0-9]{0,2})?)-[0-9]{6}\\.pcm$",options:.regularExpression) != nil}
+    let names=files.filter{name in tracks.contains(where:{name.hasPrefix($0+"-")}) && name.range(of:"^(mic(?:-g[1-9][0-9]{0,2})?|remote(?:-g[1-9][0-9]{0,2})?|app-[a-f0-9]{16}(?:-g[1-9][0-9]{0,2})?)"+MeetingAudioChunkFile.suffixPattern,options:.regularExpression) != nil}
     guard !names.isEmpty else{throw Failure(code:"cache_audio_missing")}
     let stage=root.appendingPathComponent(".audio-retirement-"+UUID().uuidString)
     try FileManager.default.createDirectory(at:stage,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
@@ -581,10 +679,14 @@ func restoreRetiredAudioAt(_ root:URL,sessionBase:URL,allowedRetiredBase:URL)thr
         var sum=0
         for (index,chunk) in chunks.enumerated() {
             guard chunk["index"] as? Int==index,chunk["start_sample"] as? Int==sum/2,let length=chunk["bytes"] as? Int,length>0,length<=320000,length%2==0,let hash=chunk["sha256"] as? String else{throw Failure(code:"cache_restore_manifest_invalid")}
-            let name=String(format:"%@-%06d.pcm",track,index);let destination=root.appendingPathComponent(name)
-            if !alreadyRestored {var existingStat=stat();guard lstat(destination.path,&existingStat) != 0,errno==ENOENT else{throw Failure(code:"cache_restore_conflict")}}
-            let pcm=(alreadyRestored ? root:source).appendingPathComponent(name);let attrs=try pcm.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey]);guard attrs.isRegularFile==true,attrs.isSymbolicLink != true,attrs.fileSize==length else{throw Failure(code:"cache_restore_chunk_invalid")}
-            let original=try Data(contentsOf:pcm);let digest=SHA256.hash(data:original).map{String(format:"%02x",$0)}.joined();guard digest==hash else{throw Failure(code:"cache_restore_hash_mismatch")};sum+=length;names.append(name)
+            let logical=String(format:"%@-%06d.pcm",track,index)
+            // The retired chunk may be PCM or FLAC; it is restored under its stored name.
+            let pcm=(alreadyRestored ? root:source).appendingPathComponent(logical)
+            guard let stored=MeetingAudioChunkFile.storedURL(pcm) else{throw Failure(code:"cache_restore_chunk_invalid")}
+            let name=stored.lastPathComponent
+            if !alreadyRestored {for candidate in [logical,MeetingAudioChunkFile.flacURL(root.appendingPathComponent(logical)).lastPathComponent] {var existingStat=stat();guard lstat(root.appendingPathComponent(candidate).path,&existingStat) != 0,errno==ENOENT else{throw Failure(code:"cache_restore_conflict")}}}
+            let attrs=try stored.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]);guard attrs.isRegularFile==true,attrs.isSymbolicLink != true,(try? MeetingAudioChunkFile.byteCount(pcm))==length else{throw Failure(code:"cache_restore_chunk_invalid")}
+            let original=try MeetingAudioChunkFile.read(pcm);let digest=SHA256.hash(data:original).map{String(format:"%02x",$0)}.joined();guard original.count==length,digest==hash else{throw Failure(code:"cache_restore_hash_mismatch")};sum+=length;names.append(name)
         }
         guard sum==bytes else{throw Failure(code:"cache_restore_manifest_invalid")};total+=bytes;manifests[url]=data;manifest["audio_cleaned"]=false;updated[url]=manifest
     }

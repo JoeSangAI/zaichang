@@ -61,7 +61,11 @@ final class TranscriptTurnHeader:NSObject {
         storage.beginEditing()
         for (range,header,fold) in changes {
             if fold {
-                header.original=storage.attributedSubstring(from:range)
+                // The header is itself an attribute. Saving that attribute back on
+                // the header retains the entire title (including the avatar) forever.
+                let saved=NSMutableAttributedString(attributedString:storage.attributedSubstring(from:range))
+                saved.removeAttribute(.zaichangTurnHeader,range:NSRange(location:0,length:saved.length))
+                header.original=saved
                 let style=NSMutableParagraphStyle();style.maximumLineHeight=0.01;style.minimumLineHeight=0.01
                 style.paragraphSpacing=0;style.paragraphSpacingBefore=0
                 storage.setAttributes([.zaichangTurnHeader:header,.font:MeetingVisualStyle.textFont(0.01),.foregroundColor:NSColor.clear,.paragraphStyle:style],range:range)
@@ -70,6 +74,8 @@ final class TranscriptTurnHeader:NSObject {
                 original.enumerateAttributes(in:NSRange(location:0,length:original.length),options:[]) {attributes,run,_ in
                     storage.setAttributes(attributes,range:NSRange(location:range.location+run.location,length:run.length))
                 }
+                storage.addAttribute(.zaichangTurnHeader,value:header,range:range)
+                header.original=nil
             }
             header.collapsed=fold
         }

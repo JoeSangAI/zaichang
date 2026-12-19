@@ -71,5 +71,28 @@ func voiceSuggestionPersistenceChecks()throws->[String] {
     var reset=names;reset.reset()
     for index in 0..<3 {reset.register(segment:"suggestion-\(index)",item:event(index))}
     try check(reset.voiceSuggestion(for:key)==nil && reset.autoNamedKeys(personID:partial.personID).isEmpty,"reset_drops_suggestions_even_when_same_ids_reappear")
+    // One rule for a shown name: only contrary evidence or the user changes it.
+    var kept=completed
+    try check(!kept.reconcileAutoVoiceprint(key:key,candidate:nil,undecided:true) && kept.displayName(speaker:key)?.value=="示例人","too_little_evidence_keeps_the_name")
+    let late=VoiceprintRecommendation(personID:partial.personID,name:"示例人",archiveRevision:4,evidenceCount:3,support:(0..<3).map{VoiceprintEvidenceRef(id:"suggestion-\($0)",revision:9)})
+    try check(!kept.reconcileAutoVoiceprint(key:key,candidate:late) && kept.displayName(speaker:key)?.value=="示例人","a_late_verdict_keeps_the_name")
+    try check(kept.nameLines(["suggestion-1"],name:"另一人",learn:false) && kept.displayName(segment:"suggestion-1")?.value=="另一人" &&
+          kept.displayName(segment:"suggestion-0")?.value=="示例人" && !kept.autoNameIsSuppressed(key),"correcting_one_line_leaves_the_rest_of_the_voice")
+    try check(kept.nameVoice(key,name:"示例甲")==[key] && kept.displayName(segment:"suggestion-0")?.value=="示例甲" &&
+          kept.displayName(segment:"suggestion-1")?.value=="另一人","naming_the_voice_keeps_a_line_given_to_someone_else")
+    kept.undo()
+    try check(kept.displayName(segment:"suggestion-0")?.origin == .voiceprint && kept.displayName(segment:"suggestion-1")?.value=="另一人","undoing_a_voice_name_returns_to_what_was_showing")
+    var joined=completed
+    joined.register(segment:"second",item:event(7,1));joined.register(segment:"stray",item:event(8,2))
+    let second=joined.key(segment:"second")!
+    _=joined.nameVoice(second,name:"乙");_=joined.confirmSegments(["stray"],name:"乙",learn:false)
+    try check(joined.nameLines(["suggestion-2"],name:"乙",learn:false) && joined.key(segment:"suggestion-2")==second && joined.displayName(segment:"suggestion-0")?.value=="示例人","a_line_of_someone_known_joins_them")
+    try check(joined.nameVoice(second,name:"乙方") != nil && ["second","stray","suggestion-2"].allSatisfy{joined.displayName(segment:$0)?.value=="乙方"},"a_corrected_name_reaches_every_line_under_it")
+    joined.undo()
+    try check(["second","stray","suggestion-2"].allSatisfy{joined.displayName(segment:$0)?.value=="乙"},"one_undo_takes_the_whole_correction_back")
+    var renamedData=completed;_=renamedData.nameVoice(key,name:"示例甲")
+    var reopened=SessionNames();for index in 0..<3 {reopened.register(segment:"suggestion-\(index)",item:event(index))}
+    try reopened.restore(renamedData.snapshot(session:session),session:session)
+    try check(reopened.displayName(speaker:key)?.value=="示例甲" && !reopened.restoredAutoNameInvalidated,"a_named_voice_reopens_without_a_second_write")
     return checks
 }

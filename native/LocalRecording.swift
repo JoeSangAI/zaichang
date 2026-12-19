@@ -51,7 +51,7 @@ final class LocalRecordingSession {
             try JSONSerialization.data(withJSONObject:metadata,options:[.sortedKeys]).write(to:directory.appendingPathComponent("meeting.json"),options:.atomic)
         }
     }
-    func finish(){for box in boxes.values {box.seal()};for store in stores.values {store.wait()}}
+    func finish(){for box in boxes.values {box.seal()};for store in stores.values {store.wait()};for store in stores.values {store.waitForCompression()}}
 }
 func runLocalRecording(config:Config)async throws {
     try config.validate();guard config.isLocalOnly,config.localRecordingConfirmed==true,config.resumeCacheID==nil else{throw Failure(code:"local_recording_not_confirmed")}

@@ -132,6 +132,13 @@ func speakerRefinementArtifactChecks(directory:URL)throws->[String] {
     let artifactURL=folder.appendingPathComponent(SpeakerRefinementArtifact.filename)
     try check(!FileManager.default.fileExists(atPath:artifactURL.path) && equalJSON(prepared.projectedEvents[0],projected[0]),"speaker_refinement_prepare_validates_without_writing")
     try SpeakerRefinementArtifact.writePrepared(prepared)
+    guard let voiceTicket=try SavedVoiceTicket.record(folder,session:session) else{throw Failure(code:"saved_voice_receipt_missing")}
+    try check(try SavedVoiceTicket.read(folder)==voiceTicket && voiceTicket.state=="pending","acoustic_commit_leaves_recoverable_voice_pass")
+    try check(try SavedVoiceTicket.record(folder,session:session)==voiceTicket,"repeated_acoustic_receipt_has_one_debt")
+    try voiceTicket.settle(folder,"unmatched")
+    try check(try SavedVoiceTicket.record(folder,session:session)==nil,"zero_match_is_settled_and_not_requeued")
+    try voiceTicket.settle(folder,"matched")
+    try check(try SavedVoiceTicket.read(folder)?.state=="unmatched","late_result_cannot_overwrite_voice_receipt")
     try SpeakerRefinementArtifact.writeValidated(data:artifactData,events:events,sourceHashes:sourceHashes,directory:folder,cacheID:cacheID)
     let loaded=SpeakerRefinementArtifact.loadApply(events:events,sourceHashes:sourceHashes,directory:folder,cacheID:cacheID)
     try check(equalJSON((loaded[0]["speaker_runs"] as? [[String:Any]])?[0]["speaker"],changedRuns[0]["speaker"]),"speaker_refinement_sidecar_round_trips_on_reopen")

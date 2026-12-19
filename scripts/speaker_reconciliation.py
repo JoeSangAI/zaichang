@@ -5,6 +5,10 @@ human corrections are never rewritten. The app reads a reversible, hash-bound
 annotation sidecar. No cross-meeting enrollment, capture, credentials or network.
 """
 from pathlib import Path
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+import audio_chunks  # noqa: E402  (recording chunks may be stored as FLAC)
 import argparse
 import collections
 import ctypes as C
@@ -143,8 +147,8 @@ def reconcile(directory, roster_names, root):
         chunks = []
         for c in m['chunks']:
             path = directory / f'{track}-{c["index"]:06}.pcm'
-            if path.is_symlink(): raise ValueError('Unsafe PCM path')
-            chunks.append(path.read_bytes())
+            if path.is_symlink() or path.with_suffix('.flac').is_symlink(): raise ValueError('Unsafe PCM path')
+            chunks.append(audio_chunks.read_chunk(path))
         data = b''.join(chunks)
         if len(data) != m['written_bytes']: raise ValueError('Incomplete preserved PCM')
         audio[track] = np.frombuffer(data, dtype='<i2'); origins[track] = m['origin_uptime']

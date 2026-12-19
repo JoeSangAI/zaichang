@@ -188,13 +188,26 @@ final class VoiceprintReferenceCache {
 // Only a person whose references span at least two other meetings can be named
 // this way; single-meeting enrollments keep the strict per-span rule because a
 // one-condition reference attracted unregistered voices in the evaluation.
-let voiceprintGroupCentroidThreshold=0.62
+// A shown name now stays, so the first recognition is held to more: in replay
+// the one stranger who got a name scored 0.63. Between the two limits the app
+// asks ("可能是") instead of naming.
+let voiceprintGroupCentroidThreshold=0.64
+let voiceprintGroupAskThreshold=0.62
 let voiceprintGroupCentroidMargin=0.10
 let voiceprintGroupOutlierFloor=0.50
+// A few spans off the group's centre (a cough, a laugh, crosstalk) do not make
+// it two people. Two such spans that agree with each other might: then only the
+// spans near the centre are named, as before.
+let voiceprintGroupKeptShare=0.75
+// Keeping a name that is already shown asks less than giving it: the group must
+// still sound like that person, and nobody else may sound closer.
+let voiceprintHoldFloor=0.50
+let voiceprintHoldMargin=0.03
 // The threshold excludes weak matches across slots on the same channel.
 // The margin is against the next named person on that channel.
 let voiceprintSessionLinkThreshold=0.80
 let voiceprintSessionLinkMargin=0.10
+let voiceprintSessionLinkHoldSlack=0.15
 // Comparing microphone and computer audio needs a separate threshold because
 // a single voice can score lower across capture sources.
 let voiceprintSessionCrossLinkThreshold=0.55
@@ -292,17 +305,42 @@ final class VoiceprintCentroidCache {
         return next
     }
 }
+// Which voices.json is on disk: its identity, size and times. Every save swaps in
+// a new file, so any write by anyone shows up as a different stamp.
+struct VoiceprintArchiveStamp:Equatable {
+    let device:Int64;let inode:UInt64;let size:Int64
+    let modified:Int;let modifiedNanoseconds:Int;let changed:Int;let changedNanoseconds:Int
+}
+// Counts full reads of one store (copies share it), for offline checks.
+final class VoiceprintArchiveReadCounter {
+    private let lock=NSLock();private var count=0
+    var value:Int {lock.lock();defer{lock.unlock()};return count}
+    func increment() {lock.lock();count+=1;lock.unlock()}
+}
 struct VoiceprintArchiveStore {
     let folder:URL;let domain:String
+    let reads=VoiceprintArchiveReadCounter()
     var file:URL {folder.appendingPathComponent("voices.json")}
+    /// nil when the file is absent or anything is not a plain file/folder; callers then read normally.
+    func stamp()->VoiceprintArchiveStamp? {
+        var folderInfo=stat(),info=stat()
+        guard lstat(folder.path,&folderInfo)==0,(folderInfo.st_mode & S_IFMT)==S_IFDIR,
+              lstat(file.path,&info)==0,(info.st_mode & S_IFMT)==S_IFREG else{return nil}
+        return VoiceprintArchiveStamp(device:Int64(info.st_dev),inode:UInt64(info.st_ino),size:Int64(info.st_size),
+            modified:Int(info.st_mtimespec.tv_sec),modifiedNanoseconds:Int(info.st_mtimespec.tv_nsec),
+            changed:Int(info.st_ctimespec.tv_sec),changedNanoseconds:Int(info.st_ctimespec.tv_nsec))
+    }
     func load()throws->VoiceprintArchive? {
         guard FileManager.default.fileExists(atPath:file.path) else{return nil}
+        reads.increment()
         guard try folder.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true,
               try file.resourceValues(forKeys:[.isSymbolicLinkKey,.fileSizeKey]).isSymbolicLink != true,
               (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=voiceprintMaximumFileBytes else{throw ProfileStoreError.invalid}
         return try JSONDecoder().decode(VoiceprintArchive.self,from:Data(contentsOf:file)).validated(domain:domain)
     }
-    func save(_ archive:VoiceprintArchive,expectedRevision:Int?=nil,expectAbsent:Bool=false,commitGate:((()throws->Void)throws->Void)?=nil)throws {
+    /// Returns the stamp of the file this call wrote (read under the archive lock), or nil if nothing was replaced.
+    @discardableResult
+    func save(_ archive:VoiceprintArchive,expectedRevision:Int?=nil,expectAbsent:Bool=false,commitGate:((()throws->Void)throws->Void)?=nil)throws->VoiceprintArchiveStamp? {
         _ = try archive.validated(domain:domain)
         if FileManager.default.fileExists(atPath:folder.path) {guard try folder.resourceValues(forKeys:[.isSymbolicLinkKey]).isSymbolicLink != true else{throw ProfileStoreError.invalid}}
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -322,14 +360,18 @@ struct VoiceprintArchiveStore {
         guard data.count<=voiceprintMaximumFileBytes else{throw VoiceprintLearningError.capacity}
         guard FileManager.default.createFile(atPath:temp.path,contents:data,attributes:[.posixPermissions:0o600]) else{throw ProfileStoreError.invalid}
         let replacingExisting=FileManager.default.fileExists(atPath:file.path)
+        var replaced=false
         let replace = {
             if replacingExisting {_ = try FileManager.default.replaceItemAt(self.file,withItemAt:temp)}else{try FileManager.default.moveItem(at:temp,to:self.file)}
+            replaced=true
         }
         // Optional cancellation gate covers only atomic replacement. Encoding,
         // temporary-file writes and the archive's CAS lock stay outside it.
         if let commitGate {try commitGate(replace)}else{try replace()}
         try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:folder.path)
         try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
+        // Still under the lock and after chmod (which moves ctime): this is the file just written.
+        return replaced ? stamp():nil
     }
 }
 struct VoiceprintEvidenceRef:Codable,Equatable {
@@ -343,6 +385,20 @@ struct VoiceprintRecommendation:Equatable {
     init(personID:String,name:String,archiveRevision:Int,evidenceCount:Int,support:[VoiceprintEvidenceRef]=[],groupConsistent:Bool=true,recognizedSupport:[VoiceprintEvidenceRef]?=nil) {
         self.personID=personID;self.name=name;self.archiveRevision=archiveRevision;self.evidenceCount=evidenceCount;self.support=support;self.groupConsistent=groupConsistent;self.recognizedSupport=recognizedSupport
     }
+}
+struct VoiceprintVerdict {
+    let candidate:VoiceprintRecommendation?
+    /// Clear spans of two different people: this voice gets no automatic name.
+    let conflict:Bool
+    /// Not enough to judge by. Whatever is shown stays.
+    let undecided:Bool
+}
+func voiceprintCentre(_ vectors:[[Double]])->[Double] {
+    guard let first=vectors.first else{return []}
+    var total=[Double](repeating:0,count:first.count)
+    for vector in vectors {for i in total.indices {total[i]+=vector[i]}}
+    let norm=sqrt(total.reduce(0){$0+$1*$1})
+    return norm>1e-12 ? total.map{$0/norm}:total
 }
 struct VoiceprintEvidence {
     let id:String;let revision:Int;let key:SessionSpeakerKey;let start:Double;let end:Double;let vector:[Double];let context:VoiceprintAcousticContext
@@ -458,19 +514,13 @@ struct VoiceprintMatcher {
     // The group's mean voice against human reference centroids. Spans far from
     // the group's own centre stay unnamed; if any are dropped, only the kept
     // spans are named. A clear voice of another person still withholds it.
-    func groupCentroidRecommendation(_ key:SessionSpeakerKey)->VoiceprintRecommendation? {
+    func groupCentroidRecommendation(_ key:SessionSpeakerKey,asking:Bool=false)->VoiceprintRecommendation? {
         guard key.session==session,!ignored.contains(key),let archive,let rows=evidence[key],rows.count>=3,!conflictingEvidence(key) else{return nil}
-        func centre(_ values:[VoiceprintEvidence])->[Double] {
-            var total=[Double](repeating:0,count:values[0].vector.count)
-            for value in values {for i in total.indices {total[i]+=value.vector[i]}}
-            let norm=sqrt(total.reduce(0){$0+$1*$1})
-            return norm>1e-12 ? total.map{$0/norm}:total
-        }
-        let first=centre(rows)
+        let first=voiceprintCentre(rows.map(\.vector))
         let kept=rows.filter{zip($0.vector,first).reduce(0.0,{$0+$1.0*$1.1})>=voiceprintGroupOutlierFloor}
         guard kept.count>=3 else{return nil}
-        let scores=centroids.table(for:archive).scores(centre(kept),excludingSession:key.session)
-        guard let best=scores.first,best.sessions>=2,best.score>=voiceprintGroupCentroidThreshold,
+        let scores=centroids.table(for:archive).scores(voiceprintCentre(kept.map(\.vector)),excludingSession:key.session)
+        guard let best=scores.first,best.sessions>=2,best.score>=(asking ? voiceprintGroupAskThreshold:voiceprintGroupCentroidThreshold),
               best.score-(scores.dropFirst().first?.score ?? 0)>=voiceprintGroupCentroidMargin,
               let person=archive.people.first(where:{$0.id==best.id && $0.enabled}) else{return nil}
         // Any span that alone clearly matches someone else marks a mixed group.
@@ -479,10 +529,51 @@ struct VoiceprintMatcher {
             if let top=single.first,top.0 != person.id,top.1>=0.60,top.1-(single.dropFirst().first?.1 ?? 0)>=0.14 {return nil}
         }
         let refs=kept.map{VoiceprintEvidenceRef(id:$0.id,revision:$0.revision)}
-        if kept.count==rows.count {
-            return VoiceprintRecommendation(personID:person.id,name:person.name,archiveRevision:archive.revision,evidenceCount:rows.count,support:Array(refs.prefix(8)))
+        if asking {return VoiceprintRecommendation(personID:person.id,name:person.name,archiveRevision:archive.revision,evidenceCount:kept.count,support:Array(refs.prefix(8)),groupConsistent:false)}
+        if groupIsOneVoice(rows,kept:kept) {
+            return VoiceprintRecommendation(personID:person.id,name:person.name,archiveRevision:archive.revision,evidenceCount:kept.count,support:Array(refs.prefix(8)))
         }
         return VoiceprintRecommendation(personID:person.id,name:person.name,archiveRevision:archive.revision,evidenceCount:kept.count,support:Array(refs.prefix(8)),groupConsistent:false,recognizedSupport:Array(refs.prefix(24)))
+    }
+    private func groupIsOneVoice(_ rows:[VoiceprintEvidence],kept:[VoiceprintEvidence])->Bool {
+        guard kept.count<rows.count else{return true}
+        guard Double(kept.count)>=Double(rows.count)*voiceprintGroupKeptShare else{return false}
+        let ids=Set(kept.map(\.id)),off=rows.filter{!ids.contains($0.id)}
+        return !off.indices.contains{i in off.indices.contains{j in j>i && voiceprintDot(off[i].vector,off[j].vector)>=0.60}}
+    }
+    // The same decision for a name already shown (see voiceprintHoldFloor).
+    private func held(_ key:SessionSpeakerKey,personID:String)->VoiceprintRecommendation? {
+        guard let archive,let person=archive.people.first(where:{$0.id==personID && $0.enabled}),
+              let rows=evidence[key],rows.count>=3,!conflictingEvidence(key) else{return nil}
+        let first=voiceprintCentre(rows.map(\.vector)),kept=rows.filter{voiceprintDot($0.vector,first)>=voiceprintGroupOutlierFloor}
+        guard kept.count>=3 else{return nil}
+        let scores=centroids.table(for:archive).scores(voiceprintCentre(kept.map(\.vector)),excludingSession:key.session)
+        guard let own=scores.first(where:{$0.id==personID})?.score,own>=voiceprintHoldFloor,
+              own-(scores.first{$0.id != personID}?.score ?? 0)>=voiceprintHoldMargin else{return nil}
+        for row in rows {
+            let single=referenceScores(row.vector,archive,excluding:key.session)
+            if let top=single.first,top.0 != personID,top.1>=0.60,top.1-(single.dropFirst().first?.1 ?? 0)>=0.14 {return nil}
+        }
+        return VoiceprintRecommendation(personID:person.id,name:person.name,archiveRevision:archive.revision,evidenceCount:kept.count,
+            support:kept.prefix(8).map{VoiceprintEvidenceRef(id:$0.id,revision:$0.revision)})
+    }
+    /// Every automatic name, live or after the meeting, comes from here.
+    /// `shown` holds the person each voice is already shown as.
+    func verdict(_ key:SessionSpeakerKey,manualNames:[SessionSpeakerKey:String],shown:SessionAutoName?)->VoiceprintVerdict {
+        if conflictingEvidence(key) {return VoiceprintVerdict(candidate:suggestion(key),conflict:true,undecided:false)}
+        let fresh=suggestion(key)
+        if let fresh,fresh.groupConsistent {return VoiceprintVerdict(candidate:fresh,conflict:false,undecided:false)}
+        let judged=(evidence[key]?.count ?? 0)>=3
+        if let shown {
+            if !judged {return VoiceprintVerdict(candidate:nil,conflict:false,undecided:true)}
+            let known=archive?.people.contains{$0.id==shown.personID && $0.enabled}==true
+            if known,shown.recognizedSupport==nil,let kept=held(key,personID:shown.personID) {return VoiceprintVerdict(candidate:kept,conflict:false,undecided:false)}
+            // Lines named one by one were each judged on their own sound; newer
+            // lines that match nobody do not unname them.
+            if known,shown.recognizedSupport != nil,fresh==nil,sessionLink(key,manualNames:manualNames)==nil {return VoiceprintVerdict(candidate:nil,conflict:false,undecided:true)}
+            if !known,let linked=sessionLink(key,manualNames:manualNames) ?? sessionLink(key,manualNames:manualNames,holding:shown.personID) {return VoiceprintVerdict(candidate:linked,conflict:false,undecided:false)}
+        }
+        return VoiceprintVerdict(candidate:fresh ?? sessionLink(key,manualNames:manualNames),conflict:false,undecided:false)
     }
     // A mixed group never receives a group-wide name. Once three independent
     // spans agree, only individually qualified, coherent spans may be named.
@@ -492,23 +583,17 @@ struct VoiceprintMatcher {
         if let complete=recommendation(key) {return complete}
         if groupCentroid,let group=groupCentroidRecommendation(key) {return group}
         if let partial=partialSuggestion(key) {return partial}
-        return groupCentroid ? crossSceneSuggestion(key):nil
+        return groupCentroid ? groupCentroidRecommendation(key,asking:true) ?? crossSceneSuggestion(key):nil
     }
     // Someone so far heard only on the other kind of audio, so this scene has
     // nothing of theirs to compare with. Asked, not asserted: no name is shown
     // until a click, and that click is what adds the scene to the library.
     private func crossSceneSuggestion(_ key:SessionSpeakerKey)->VoiceprintRecommendation? {
         guard key.session==session,!ignored.contains(key),let archive,let rows=evidence[key],rows.count>=3,!conflictingEvidence(key) else{return nil}
-        func centre(_ values:[VoiceprintEvidence])->[Double] {
-            var total=[Double](repeating:0,count:values[0].vector.count)
-            for value in values {for i in total.indices {total[i]+=value.vector[i]}}
-            let norm=sqrt(total.reduce(0){$0+$1*$1})
-            return norm>1e-12 ? total.map{$0/norm}:total
-        }
         let own=VoiceprintAcousticContext.channel(for:key.source),other=own=="microphone" ? "system":"microphone"
-        let first=centre(rows),kept=rows.filter{voiceprintDot($0.vector,first)>=voiceprintGroupOutlierFloor}
+        let first=voiceprintCentre(rows.map(\.vector)),kept=rows.filter{voiceprintDot($0.vector,first)>=voiceprintGroupOutlierFloor}
         guard kept.count>=3 else{return nil}
-        let table=centroids.table(for:archive),scores=table.sceneScores(centre(kept),channel:other,excludingSession:key.session)
+        let table=centroids.table(for:archive),scores=table.sceneScores(voiceprintCentre(kept.map(\.vector)),channel:other,excludingSession:key.session)
         guard let best=scores.first,best.score>=voiceprintCrossSceneThreshold,
               best.score-(scores.dropFirst().first?.score ?? 0)>=voiceprintCrossSceneMargin,
               table.sceneSampleCount(best.id,channel:own,excludingSession:key.session)<3,
@@ -556,33 +641,31 @@ struct VoiceprintMatcher {
     // one, another group whose mean voice clearly matches shows the same name.
     // Never a training label: only a person's own confirmation enrolls their
     // voice.
-    func sessionLink(_ key:SessionSpeakerKey,manualNames:[SessionSpeakerKey:String])->VoiceprintRecommendation? {
+    func sessionLink(_ key:SessionSpeakerKey,manualNames:[SessionSpeakerKey:String],holding:String?=nil)->VoiceprintRecommendation? {
+        // `holding` is the link already shown: keeping it asks less than making it.
         guard key.session==session,!ignored.contains(key),manualNames[key]==nil,let rows=evidence[key],rows.count>=3 else{return nil}
-        func centre(_ values:[VoiceprintEvidence])->[Double] {
-            var total=[Double](repeating:0,count:values[0].vector.count)
-            for value in values {for i in total.indices {total[i]+=value.vector[i]}}
-            let norm=sqrt(total.reduce(0){$0+$1*$1})
-            return norm>1e-12 ? total.map{$0/norm}:total
-        }
         let channel=VoiceprintAcousticContext.channel(for:key.source)
-        let voice=centre(rows)
+        let voice=voiceprintCentre(rows.map(\.vector))
         func best(sameChannel:Bool,threshold:Double)->(String,[SessionSpeakerKey],Double)? {
             var byName:[String:[SessionSpeakerKey]]=[:]
             for (other,name) in manualNames where other != key && other.session==key.session && (VoiceprintAcousticContext.channel(for:other.source)==channel)==sameChannel {byName[name,default:[]].append(other)}
+            let threshold=holding==nil ? threshold:threshold-voiceprintSessionLinkHoldSlack,margin=holding==nil ? voiceprintSessionLinkMargin:voiceprintHoldMargin
             let scores=byName.compactMap { name,keys -> (String,[SessionSpeakerKey],Double)? in
                 let references=keys.flatMap{evidence[$0] ?? []}
                 guard references.count>=3 else{return nil}
-                return (name,keys,voiceprintDot(voice,centre(references)))
+                return (name,keys,voiceprintDot(voice,voiceprintCentre(references.map(\.vector))))
             }.sorted{$0.2>$1.2}
-            guard let top=scores.first,top.2>=threshold,top.2-(scores.dropFirst().first?.2 ?? 0)>=voiceprintSessionLinkMargin else{return nil}
+            guard let top=scores.first,top.2>=threshold,top.2-(scores.dropFirst().first?.2 ?? 0)>=margin,holding==nil || holding==linkID(top.1) else{return nil}
             return top
         }
         guard let best=best(sameChannel:true,threshold:voiceprintSessionLinkThreshold) ?? best(sameChannel:false,threshold:voiceprintSessionCrossLinkThreshold) else{return nil}
-        // Stable across renames of the named person, so a correction carries over.
-        let anchor=best.1.map{[$0.source,$0.epoch,$0.identity].joined(separator:"|")}.sorted()[0]
-        let hash=Array(historicalVoiceHash(Data((key.session+"|"+anchor).utf8)).prefix(32))
-        let id=[hash[0..<8],hash[8..<12],hash[12..<16],hash[16..<20],hash[20..<32]].map{String($0)}.joined(separator:"-")
-        return VoiceprintRecommendation(personID:id,name:best.0,archiveRevision:max(1,archive?.revision ?? 1),evidenceCount:rows.count,support:rows.suffix(8).map{VoiceprintEvidenceRef(id:$0.id,revision:$0.revision)})
+        return VoiceprintRecommendation(personID:linkID(best.1),name:best.0,archiveRevision:max(1,archive?.revision ?? 1),evidenceCount:rows.count,support:rows.suffix(8).map{VoiceprintEvidenceRef(id:$0.id,revision:$0.revision)})
+    }
+    // Stable across renames of the named person, so a correction carries over.
+    private func linkID(_ keys:[SessionSpeakerKey])->String {
+        let anchor=keys.map{[$0.source,$0.epoch,$0.identity].joined(separator:"|")}.sorted()[0]
+        let hash=Array(historicalVoiceHash(Data(((session ?? "")+"|"+anchor).utf8)).prefix(32))
+        return [hash[0..<8],hash[8..<12],hash[12..<16],hash[16..<20],hash[20..<32]].map{String($0)}.joined(separator:"-")
     }
     var evidencedKeys:[SessionSpeakerKey] {Array(evidence.keys)}
     mutating func importSavedEvidence(_ rows:[SavedVoiceRecognitionEvidence]) {
@@ -692,7 +775,8 @@ enum VoiceprintLearningError:Error {
     case invalidConfirmation,conflictingIdentity,conflictingVoice,revokedConfirmation,capacity,disabled
 }
 let voiceprintMaximumPeople=64
-private let voiceprintMaximumFileBytes=16_000_000
+// The list cache uses the same admission bound as load and save.
+let voiceprintMaximumFileBytes=16_000_000
 let voiceprintMaximumContributions=512
 let voiceprintMaximumContributionSamples=2048
 private let voiceprintMaximumRevocations=2048

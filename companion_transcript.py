@@ -24,6 +24,7 @@ name ({"account": "person"}); accounts missing from it are never named.
 from __future__ import annotations
 
 import argparse
+import audio_chunks
 import collections
 import datetime as dt
 import difflib
@@ -262,7 +263,7 @@ class VoiceProbe:
             cs = c['start_sample']; ce = cs + c['bytes'] // 2
             if ce <= s0 or cs >= s1:
                 continue
-            data = np.frombuffer((self.directory / f"{track}-{c['index']:06d}.pcm").read_bytes(), dtype='<i2')
+            data = np.frombuffer(audio_chunks.read_chunk(self.directory / f"{track}-{c['index']:06d}.pcm"), dtype='<i2')
             out.append(data[max(0, s0 - cs):min(len(data), s1 - cs)])
         return np.concatenate(out).astype(np.float32) / 32768.0 if out else np.zeros(0, np.float32)
 

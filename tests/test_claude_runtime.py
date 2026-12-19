@@ -360,6 +360,38 @@ class AssistantOnClaude(Isolated):
         self.assertIn("预算下周定", answer)
         self.assertIn("mcp__lookup__find", self.sessions()[-1]["tools"])
 
+    async def test_each_answer_logs_its_timing_but_not_its_words(self):
+        with self.assertLogs("assistant_runtime", level="WARNING") as logs:
+            await self.service.cmd_send("w", {"text": 'CALL meeting_search {"query": "预算"}'})
+            requests = lambda: [r for r in self.store.tasks("w") if r["kind"] == "work" and r["lane"] == "request"]
+            await self.wait(lambda: requests() and requests()[-1]["status"] == "completed")
+            await self.wait(lambda: any("zaichang-answer-timing" in line for line in logs.output))
+        line = next(line for line in logs.output if "zaichang-answer-timing" in line)
+        timing = json.loads(line.split("zaichang-answer-timing ", 1)[1])
+        self.assertEqual((timing["provider"], timing["model"], timing["status"]), ("claude", "haiku", "completed"))
+        self.assertEqual(timing["tool_calls"], 1)
+        for key in ("queue_seconds", "session_seconds", "first_event_seconds", "first_token_seconds",
+                    "model_seconds", "tool_seconds", "total_seconds"):
+            self.assertIsInstance(timing[key], (int, float), key)
+        self.assertLessEqual(timing["first_token_seconds"], timing["model_seconds"])
+        self.assertFalse(timing["warm_session"])
+        self.assertNotIn("预算", line)
+
+    async def test_a_used_spare_is_replaced_while_its_answer_still_runs(self):
+        self.service.warm_requests = True
+        self.service.headroom = lambda: 10_000
+        pool = self.service.runtime.pools["claude"]
+        await self.service._reconcile_processes()
+        first = pool.spare[1]
+        with self.assertLogs("assistant_runtime", level="WARNING") as logs:
+            await self.service.cmd_send("w", {"text": "WAIT"})
+            # The next question asked during this answer finds a ready session too.
+            await self.wait(lambda: pool.spare is not None and pool.spare[1] is not first)
+            await self.service.cmd_cancel("w", {})
+            await self.wait(lambda: any("zaichang-answer-timing" in line for line in logs.output))
+        timing = json.loads(next(l for l in logs.output if "zaichang-answer-timing" in l).split(" ", 1)[1].split("zaichang-answer-timing ", 1)[-1])
+        self.assertTrue(timing["warm_session"])
+
     async def test_a_request_can_look_a_name_up_in_the_owners_read_only_server(self):
         await self.service.cmd_send("w", {"text": 'CALL lookup:find {"name": "合成人物"}'})
         requests = lambda: [r for r in self.store.tasks("w") if r["kind"] == "work" and r["lane"] == "request"]

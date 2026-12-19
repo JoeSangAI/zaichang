@@ -40,7 +40,7 @@ import AppKit
           let root=Bundle.main.object(forInfoDictionaryKey:"AdapterRoot") as? String,
           UUID(uuidString:cacheID) != nil,directory.standardizedFileURL.path.hasPrefix(root+"/.runtime/") else{throw Failure(code:"saved_review_scope")}
     guard cacheRoot==meetingCacheRoot() || cacheRoot.standardizedFileURL.path.hasPrefix(root+"/.runtime/") else{throw Failure(code:"saved_review_scope")}
-    guard let meeting=try cachedMeetings(in:cacheRoot,recoverInterrupted:false).first(where:{$0.id==cacheID}) else{throw Failure(code:"saved_review_missing")}
+    guard let meeting=try cachedMeeting(in:cacheRoot,id:cacheID,recoverInterrupted:false) else{throw Failure(code:"saved_review_missing")}
     let events=try meeting.events();let metadata=try meeting.metadata()
     guard let session=metadata["session"] as? String else{throw Failure(code:"saved_review_session")}
     try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])

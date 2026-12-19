@@ -40,7 +40,7 @@ import AppKit
     var other=event(9);other["segment_id"]="voice-other";other["speaker"]=["basis":"anonymous_cluster","cluster_id":1,"source_id":"mic","epoch":key.epoch]
     batchNames.register(segment:"voice-other",item:other)
     let beforeBatchRevision=batchNames.correctionRevision
-    try check(batchNames.assignBatch(segmentIDs:["voice-0","voice-1"],to:batchNames.key(segment:"voice-other")!,humanConfirmed:true) && batchNames.correctionRevision==beforeBatchRevision+1 && batchNames.displayName(speaker:key)==nil && batchNames.autoNameIsSuppressed(key),"manual_batch_with_automatic_name_advances_one_revision")
+    try check(batchNames.assignBatch(segmentIDs:["voice-0","voice-1"],to:batchNames.key(segment:"voice-other")!,humanConfirmed:true) && batchNames.correctionRevision==beforeBatchRevision+1 && batchNames.displayName(segment:"voice-2")?.value==people[0].name && !batchNames.autoNameIsSuppressed(key),"moving_lines_out_of_a_voice_leaves_its_other_lines_named")
     let savedNames=try names.snapshot(session:key.session)
     try check(!String(decoding:savedNames,as:UTF8.self).contains("identity_features"),"saved_automatic_name_contains_no_voice_vector")
     var restoredNames=SessionNames()
@@ -58,7 +58,7 @@ import AppKit
     var manualNames=names
     try check(manualNames.renameSpeaker(key:key,name:"人工确认") && manualNames.name(speaker:key)=="人工确认" && manualNames.displayName(speaker:key)?.origin == .manual,"human_name_overrides_automatic_name")
     _ = manualNames.undo()
-    try check(manualNames.displayName(speaker:key)==nil && manualNames.autoNameIsSuppressed(key) && !manualNames.reconcileAutoVoiceprint(key:key,candidate:accepted),"undo_does_not_reapply_rejected_automatic_name")
+    try check(manualNames.displayName(speaker:key)?.origin == .voiceprint && manualNames.displayName(speaker:key)?.value==people[0].name,"undo_returns_to_the_automatic_name_that_was_showing")
     var revokedNames=names
     try check(revokedNames.dismissAutoName(key) && revokedNames.displayName(speaker:key)==nil && !revokedNames.reconcileAutoVoiceprint(key:key,candidate:accepted),"explicit_revoke_stays_silent_this_meeting")
     for _ in 0..<12 {_ = matcher.observe(event(2),domain:archive.inputKind)}
@@ -142,17 +142,17 @@ import AppKit
     var revised=event(0);revised["revision"]=2;revised.removeValue(forKey:"identity_features")
     var revisionLine=try JSONSerialization.data(withJSONObject:revised);revisionLine.append(10)
     revisionView.readLock.lock();revisionView.pending.append(revisionLine);revisionView.readLock.unlock();revisionView.drain()
-    for _ in 0..<100 {if revisionView.naming.displayName(speaker:key)==nil {break};try await Task.sleep(nanoseconds:10_000_000)}
+    revisionView.voiceprintService?.queue.sync{};try await Task.sleep(nanoseconds:50_000_000)
     try revisionView.settleTranscriptForOfflineReview()
     revisionView.cacheWriteQueue.sync{}
     var reopenedRevision=SessionNames()
     for i in 0..<3 {reopenedRevision.register(segment:"voice-\(i)",item:i==0 ? revised:event(i))}
     try reopenedRevision.restore(Data(contentsOf:revisionNamesFile),session:key.session)
-    try check(revisionView.naming.displayName(speaker:key)==nil && !revisionView.output.string.contains("测试甲方") && !revisionView.transcriptExport().contains("测试甲方") && !reopenedRevision.autoNameIsSuppressed(key),"temporary_revision_withdraws_without_permanent_suppression")
+    try check(revisionView.naming.displayName(speaker:key)?.value=="测试甲方" && revisionView.output.string.contains("测试甲方") && revisionView.transcriptExport().contains("测试甲方") && !reopenedRevision.autoNameIsSuppressed(key),"losing_one_sample_is_not_evidence_against_the_name")
     revised["revision"]=3;revised["identity_features"]=event(0)["identity_features"]
     revisionView.receive(revised)
     for _ in 0..<100 {if revisionView.naming.displayName(speaker:key)?.origin == .voiceprint {break};try await Task.sleep(nanoseconds:10_000_000)}
-    try check(revisionView.naming.displayName(speaker:key)?.origin == .voiceprint,"voice_name_returns_when_temporary_evidence_recovers")
+    try check(revisionView.naming.displayName(speaker:key)?.origin == .voiceprint,"voice_name_still_shown_when_evidence_recovers")
     var semantic=SessionNames()
     func intro(_ i:Int,_ text:String)->[String:Any] {var value=event(i);value["text"]=text;value.removeValue(forKey:"identity_features");return value}
     let firstIntro=intro(20,"大家好，我叫张三。"),secondIntro=intro(21,"我的名字是张三。")
@@ -182,7 +182,7 @@ import AppKit
     _=manualSemantic.renameSpeaker(key:key,name:"人工姓名");_=manualSemantic.observeSemanticName(firstIntro)
     try check(manualSemantic.displayName(speaker:key)?.value=="人工姓名" && manualSemantic.displayName(speaker:key)?.origin == .manual,"manual_name_overrides_semantic_inference")
     _=manualSemantic.undo();_=manualSemantic.observeSemanticName(secondIntro)
-    try check(manualSemantic.displayName(speaker:key)==nil,"manual_undo_does_not_reapply_semantic_inference")
+    try check(manualSemantic.name(speaker:key)==nil && !manualSemantic.autoNameIsSuppressed(key),"undoing_a_name_does_not_block_automatic_names")
     var learner=VoiceprintMatcher();learner.reset(session:key.session)
     for i in 0..<3 {_=learner.observe(event(i,vector(7)),domain:archive.inputKind)}
     let learnedSamples=learner.enrollmentSamples(key)
@@ -223,6 +223,23 @@ import AppKit
     func confirmation(_ name:String)->SessionVoiceConfirmation {SessionVoiceConfirmation(id:UUID().uuidString,session:key.session,name:name,person:nil,segmentIDs:["voice-0","voice-1","voice-2"],createdAt:ISO8601DateFormatter().string(from:Date()))}
     memoryService.synchronize(session:key.session,confirmations:[confirmation("人工新姓名")]) {_ in };memoryService.queue.sync{}
     try check((try targetStore.load()!).people.contains(where:{$0.name=="人工新姓名" && $0.samples.count==3}),"explicit_manual_action_reaches_reference_store")
+    // Every live segment asks again. With a confirmed name and no new sample, the
+    // whole voices.json is read at most once, and nothing is written.
+    let learnedRevision=try targetStore.load()!.revision,readsBeforeRepeats=targetStore.reads.value
+    for _ in 0..<12 {for i in 0..<3 {memoryService.observe(event(i,vector(6))) {_,_,_,_ in }}}
+    memoryService.queue.sync{}
+    try check(targetStore.reads.value-readsBeforeRepeats<=1,"repeated_segments_with_confirmed_name_read_voice_archive_once")
+    // Another writer replaces the file: the next segment reads it again, once, and keeps that writer's change.
+    let otherWriter=VoiceprintArchiveStore(folder:targetStore.folder,domain:targetStore.domain)
+    let learned=try otherWriter.load()!
+    let externallyChanged=try archiveSettingVoiceEnabled(learned,personID:learned.knownPeople.first{$0.name=="人工新姓名"}!.id,enabled:false,domain:targetStore.domain)
+    try otherWriter.save(externallyChanged,expectedRevision:learnedRevision)
+    let readsBeforeExternal=targetStore.reads.value
+    for _ in 0..<4 {for i in 0..<3 {memoryService.observe(event(i,vector(6))) {_,_,_,_ in }}}
+    memoryService.queue.sync{}
+    let readsAfterExternal=targetStore.reads.value-readsBeforeExternal
+    let afterExternal=try otherWriter.load()!
+    try check(readsAfterExternal==1 && afterExternal.revision==externallyChanged.revision && afterExternal.people.first{$0.name=="人工新姓名"}?.enabled==false,"external_voice_archive_rewrite_is_read_again_once")
     let waitingStore=VoiceprintArchiveStore(folder:directory.appendingPathComponent("pending-manual-memory"),domain:archive.inputKind)
     let waitingService=VoiceprintRecommendationService(store:waitingStore);waitingService.reset(key.session)
     waitingService.observe(event(0,vector(8))) {_,_,_,_ in };waitingService.queue.sync{}
@@ -243,8 +260,7 @@ import AppKit
     semanticView.receive(["type":"started","session":key.session,"cache_id":UUID().uuidString])
     semanticView.receive(firstIntro);semanticView.receive(secondIntro)
     try semanticView.settleTranscriptForOfflineReview()
-    try check(semanticView.naming.displayName(speaker:key)?.origin == .semantic && semanticView.transcriptExport().contains("张三"),"production_receive_and_export_preserve_semantic_provenance")
-    try check(semanticView.acceptVoiceprintRecommendation(key) && semanticView.naming.name(speaker:key)=="张三" && semanticView.naming.displayName(speaker:key)?.origin == .manual,"explicit_semantic_confirmation_becomes_manual_name")
+    try check(semanticView.naming.displayName(speaker:key)==nil && semanticView.transcriptExport().contains("发言人 1"),"words_alone_never_name_a_voice")
     let ui=try await minimalVoiceprintUIChecks(owner:view,key:key,directory:directory);checks.append(contentsOf:ui)
     view.cacheWriteQueue.sync{}
     var reopenedAfterRevoke=SessionNames();for i in 0..<3 {reopenedAfterRevoke.register(segment:"voice-\(i)",item:event(i))}

@@ -737,6 +737,7 @@ func runSourceCaptureSession(config: Config) async throws {
     var entries: [String: SourceCaptureEntry] = [:]
     let generations = AudioTrackGenerations(existing:Array(reservedTracks))
     var sourceMetadata: [String: [String: Any]] = [:]
+    var sourcesWithPCM=Set<String>()
     for value in existingMetadata["audio_sources"] as? [[String:Any]] ?? [] {
         if let id=value["source_id"] as? String,isTranscriptAudioTrack(id) {sourceMetadata[id]=value}
     }
@@ -1472,6 +1473,17 @@ func runSourceCaptureSession(config: Config) async throws {
             case .none: break
             }
             if !paused && now-lastLevelEmission>=0.1 {
+                // Discovery is not proof of received sound. A single event per
+                // source generation, after admission, lets the UI distinguish
+                // a live microphone from a call whose other track has not begun.
+                for track in generations.active.values where !sourcesWithPCM.contains(track) {
+                    guard let entry=entries[track],(entry.producer.signalMetrics(now:now)["nonzero_frames"] as? Int ?? 0)>0,
+                          let source=sourceMetadata[track] else{continue}
+                    sourcesWithPCM.insert(track)
+                    emit(["type":"audio_source","session":config.session,"source_id":track,
+                          "state":"receiving","application_name":source["application_name"] ?? NSNull(),
+                          "bundle_id":source["bundle_id"] ?? NSNull()])
+                }
                 let mic=rawBox.signalMetrics(now:now)
                 let appSignals=entries.values.filter{$0.sourceID != micTrack}.map{$0.producer.signalMetrics(now:now)}
                 let fresh=appSignals.filter{($0["last_packet_age_seconds"] as? Double ?? 10)<0.5}

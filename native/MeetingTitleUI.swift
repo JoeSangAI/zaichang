@@ -91,7 +91,7 @@ extension Delegate {
         let task=Task.detached { [weak self] in
             if let pauseTask {await pauseTask.value}
             guard !Task.isCancelled else{return}
-            guard let item=try? cachedMeetings(in:directory.deletingLastPathComponent()).first(where:{$0.id==id}),let events=try? item.events() else{
+            guard let item=try? cachedMeeting(in:directory.deletingLastPathComponent(),id:id),let events=try? item.events() else{
                 await MainActor.run {
                     if finalized {self?.finalTitleTasks.removeValue(forKey:id)}
                     else if self?.titleRevision==revision {self?.titleTask=nil}

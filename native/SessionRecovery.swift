@@ -131,9 +131,28 @@ func offlineQACacheRoot()->URL {
 }
 func meetingCacheRoot()->URL {RuntimeConfiguration.dataRoot().appendingPathComponent("SessionCache")}
 func cachedMeetings(in root:URL,recoverInterrupted:Bool=true)throws->[CachedMeeting] {
+    try readCachedMeetings(in:root,matching:nil,recoverInterrupted:recoverInterrupted)
+}
+
+/// A title, tidy-up or history read has one owner. Never walk other meetings'
+/// journals on its behalf, especially on the writer that seals the last call.
+func cachedMeeting(in root:URL,id:String,recoverInterrupted:Bool=true)throws->CachedMeeting? {
+    guard UUID(uuidString:id) != nil else{return nil}
+    return try readCachedMeetings(in:root,matching:id,recoverInterrupted:recoverInterrupted).first
+}
+
+private func readCachedMeetings(in root:URL,matching id:String?,recoverInterrupted:Bool)throws->[CachedMeeting] {
     guard FileManager.default.fileExists(atPath:root.path) else{return []}
     var result:[CachedMeeting]=[]
-    let folders=try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey,.creationDateKey],options:[.skipsHiddenFiles])
+    let folders:[URL]
+    if let id {
+        let target=root.appendingPathComponent(id,isDirectory:true)
+        guard FileManager.default.fileExists(atPath:target.path),
+              try target.resourceValues(forKeys:[.nameKey]).name==id else{return []}
+        folders=[target]
+    } else {
+        folders=try FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isSymbolicLinkKey,.creationDateKey],options:[.skipsHiddenFiles])
+    }
     for folder in folders where UUID(uuidString:folder.lastPathComponent) != nil {
         let props=try folder.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey,.creationDateKey]);guard props.isDirectory==true,props.isSymbolicLink != true else{continue}
         // Manifest-only gate keeps ordinary library refresh cheap. Recovery

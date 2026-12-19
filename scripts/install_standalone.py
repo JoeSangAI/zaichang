@@ -24,9 +24,10 @@ STAGE = WORK / ".在场.app.installing"
 APP = WORK / "在场.app"
 HELPER_SOURCE = QA_APP / "Contents/Helpers/会议采集离线QA.app"
 HELPER_RELATIVE = Path("Contents/Resources/Runtime/native/nightly-build/会议采集候选.app")
+SENTINEL_RELATIVE = Path("Contents/Library/LoginItems/在场来电提示.app")
 PYTHON_MODULES = (
     "adapter.py", "assistant_runtime.py", "codex_runtime.py", "claude_runtime.py", "claude_tools_mcp.py", "audio_sources.py",
-    "capture_supervisor.py", "coarse_audio.py", "dual_track.py", "fee_meter.py",
+    "audio_chunks.py", "capture_supervisor.py", "coarse_audio.py", "dual_track.py", "fee_meter.py",
     "gui_worker.py", "identity_bridge.py", "identity_control.py", "identity_session.py",
     "live_trial.py", "meeting_context.py", "model_standby.py", "public_audio_trial.py",
     "runtime_config.py", "shared_terms.py", "shared_people.py", "speaker_identity.py",
@@ -186,6 +187,12 @@ def rewrite_bundle(stage: Path, runtime_hashes: dict[str, str]) -> dict:
         info.pop(key, None)
     info_path.write_bytes(plistlib.dumps(info, sort_keys=True))
 
+    sentinel_info_path = stage / SENTINEL_RELATIVE / "Contents/Info.plist"
+    sentinel_info = plistlib.loads(sentinel_info_path.read_bytes())
+    sentinel_info.update({"CFBundleIdentifier": BUNDLE_ID + ".call-prompt", "CFBundleVersion": BUILD,
+                          "CFBundleShortVersionString": VERSION, "DataRootName": "ZaichangStandalone"})
+    sentinel_info_path.write_bytes(plistlib.dumps(sentinel_info, sort_keys=True))
+
     app_binary = stage / "Contents/MacOS/MeetingAssistant"
     helper_binary = helper_target / "Contents/MacOS/MeetingCapture"
     if not app_binary.is_file() or not helper_binary.is_file():
@@ -206,6 +213,11 @@ def verify(stage: Path) -> dict:
         raise RuntimeError("App bundle metadata does not match the standalone release policy")
     if any(helper_info.get(key) != value for key, value in expected.items()):
         raise RuntimeError("Capture helper metadata does not match the standalone release policy")
+    sentinel_info = plistlib.loads((stage / SENTINEL_RELATIVE / "Contents/Info.plist").read_bytes())
+    if (sentinel_info.get("CFBundleIdentifier") != info.get("CFBundleIdentifier", "") + ".call-prompt"
+            or sentinel_info.get("CFBundleVersion") != info.get("CFBundleVersion")
+            or sentinel_info.get("DataRootName") != info.get("DataRootName") or sentinel_info.get("LSUIElement") is not True):
+        raise RuntimeError("Call prompt login item does not match the app it ships in")
     if "AdapterRoot" in info or "AdapterRoot" in helper_info:
         raise RuntimeError("App bundle contains a build-machine source path")
     runtime = stage / "Contents/Resources/Runtime"
@@ -232,6 +244,7 @@ def sign(stage: Path, identity: str) -> None:
         run("codesign", "--force", "--deep", "--sign", "-", str(stage))
         return
     run("codesign", "--force", "--sign", identity, "--timestamp=none", str(stage / HELPER_RELATIVE))
+    run("codesign", "--force", "--sign", identity, "--timestamp=none", str(stage / SENTINEL_RELATIVE))
     run("codesign", "--force", "--sign", identity, "--timestamp=none", str(stage))
 
 

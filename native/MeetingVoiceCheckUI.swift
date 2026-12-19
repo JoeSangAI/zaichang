@@ -8,6 +8,7 @@ import Foundation
 /// and only shown for the names it was made for.
 extension Delegate {
     func scheduleVoiceCheck(delay:Double=3) {
+        guard !contextProjectionOnly else{return}
         voiceCheckPending?.cancel()
         let work=DispatchWorkItem{[weak self] in self?.startVoiceCheck()}
         voiceCheckPending=work

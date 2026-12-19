@@ -70,6 +70,36 @@ import Foundation
     }
     if ProcessInfo.processInfo.environment["ZAICHANG_FOLD_DEBUG"] != nil {print("fold-debug",foldedStates)}
     try check(foldedStates==[false,true,false,false] && folded.output.string.contains("连续第1句。") && folded.transcriptExport().contains("连续第1句。"),"same_speaker_continuation_folds_header_only")
+    // Fold, reopen and fold again using the real rendered title. Replacing a
+    // transcript must also release the folded title and its attachments.
+    weak var releasedHeader:TranscriptTurnHeader?
+    let roundTrip:Bool=autoreleasepool {
+        let source=folded.output.textStorage!
+        var title:NSAttributedString?
+        source.enumerateAttribute(.zaichangTurnHeader,in:NSRange(location:0,length:source.length)) {value,range,stop in
+            guard value is TranscriptTurnHeader else{return}
+            title=source.attributedSubstring(from:range);stop.pointee=true
+        }
+        guard let title,title.length>1 else{return false}
+        let copy=NSTextStorage(attributedString:title)
+        copy.append(title)
+        let one=NSRange(location:0,length:title.length),two=NSRange(location:title.length,length:title.length)
+        let a=TranscriptTurnHeader(continuationKey:"fold-a",start:10,end:13)
+        let b=TranscriptTurnHeader(continuationKey:"fold-a",start:16,end:18)
+        releasedHeader=b
+        copy.addAttribute(.zaichangTurnHeader,value:a,range:one)
+        copy.addAttribute(.zaichangTurnHeader,value:b,range:two)
+        let original=copy.attributedSubstring(from:two)
+        TranscriptTurnHeader.refresh(copy)
+        guard b.collapsed,b.original?.attribute(.zaichangTurnHeader,at:0,effectiveRange:nil)==nil else{return false}
+        copy.removeAttribute(.zaichangTurnHeader,range:one)
+        TranscriptTurnHeader.refresh(copy)
+        guard !b.collapsed,b.original==nil,copy.attributedSubstring(from:two).isEqual(to:original) else{return false}
+        copy.addAttribute(.zaichangTurnHeader,value:a,range:one)
+        TranscriptTurnHeader.refresh(copy,near:[one])
+        return b.collapsed
+    }
+    try check(roundTrip && releasedHeader==nil,"folded_title_round_trips_and_releases_its_avatar")
     // A realistic synthetic conversation for visual review (offscreen, light).
     do {
         NSApp.appearance=NSAppearance(named:.aqua)

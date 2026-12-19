@@ -82,7 +82,7 @@ enum SpeakerAudioPreview {
             let next=cursor+bytes;defer{cursor=next}
             guard next>lo,cursor<hi else{continue}
             let file=pcmFolder.appendingPathComponent(String(format:"%@-%06d.pcm",track,index))
-            var data=try read(file,limit:320000)
+            var data=try MeetingAudioChunkFile.readChecked(file,code:"speaker_preview_changed")
             if let hash=chunk["sha256"] as? String {
                 guard data.count==bytes,hash==SHA256.hash(data:data).map({String(format:"%02x",$0)}).joined() else{throw Failure(code:"speaker_preview_changed")}
             } else {
