@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">在场 · 实时会议 AI 助理</h1>
-<p align="center"><strong>开会，多一个同事在场。</strong><br>微信语音、线上会议、围桌讨论，都能在 Mac 上记。<br>会还没开完，就能追问原话，让助理做出第一稿。</p>
+<p align="center"><strong>开会，多一个同事在场。</strong><br>微信语音、视频会、面谈，都能用 Mac 记。<br>边开会边追问，散会前就能看第一稿。</p>
 <p align="center"><a href="docs/AGENT_SETUP.md"><strong>让 AI 帮我安装 →</strong></a>　 · 　<a href="https://www.bilibili.com/video/BV1uAWn6NEiU/">看 60 秒品牌片</a></p>
 
 [![播放在场品牌片：林晓一天里的三场会议](docs/assets/zaichang-film.jpg)](https://www.bilibili.com/video/BV1uAWn6NEiU/)
