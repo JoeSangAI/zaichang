@@ -262,6 +262,23 @@ def release_workspace():
     return tempfile.TemporaryDirectory(prefix='zaichang-', dir=parent)
 
 
+def check_listener_config(app):
+    """Validate the packaged flags against the desktop CLI the app prefers. No turn or login."""
+    cli = next((root / 'ChatGPT.app/Contents/Resources/codex-cli/bin/codex'
+                for root in (Path('/Applications'), Path.home() / 'Applications')
+                if os.access(root / 'ChatGPT.app/Contents/Resources/codex-cli/bin/codex', os.X_OK)), None)
+    if cli is None:
+        return  # The desktop integration is optional.
+    import ast
+    source = (app / 'Contents/Resources/Runtime/codex_runtime.py').read_text(encoding='utf-8')
+    args = next(ast.literal_eval(node.value) for node in ast.parse(source).body
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', '') == 'NO_TOOLS_ARGS')
+    result = subprocess.run([cli, 'app-server', *args, '--print-startup-config'], cwd=Path.home(),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+    if result.returncode:
+        raise RuntimeError('Codex 无法加载在场的旁听启动参数，请检查 NO_TOOLS_ARGS')
+
+
 def build(clone, version):
     sys.path.insert(0, str(clone))
     import app_version
@@ -283,6 +300,7 @@ def build(clone, version):
                        cwd=stage, check=True, stdout=subprocess.DEVNULL)
         built = stage / relative
         verify_signature(built / app.name)
+        check_listener_config(built / app.name)
         for old in work.glob('在场.previous-*.app'):
             shutil.rmtree(old)
         if app.exists():

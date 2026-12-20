@@ -19,7 +19,7 @@ from typing import Any, Awaitable, Callable
 
 # A task with no tools needs none of the user's MCP servers, plugins or hooks.
 NO_TOOLS_ARGS = ("-c", "mcp_servers={}", "-c", "features.plugins=false", "-c", "features.apps=false",
-                 "-c", "features.skills=false", "-c", "notify=[]", "-c", "project_doc_max_bytes=0",
+                 "-c", "notify=[]", "-c", "project_doc_max_bytes=0",
                  "-c", "features.shell_snapshot=false", "-c", 'web_search="disabled"',
                  "-c", "include_apps_instructions=false", "-c", "include_environment_context=false",
                  "-c", "include_permissions_instructions=false")
