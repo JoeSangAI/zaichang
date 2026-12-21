@@ -7,6 +7,7 @@ enum VoiceMemoryEdit {case rename(String,String),merge(String,String)}
 func sameVoiceHeading(_ previous:VoiceprintRecommendation?,_ current:VoiceprintRecommendation?)->Bool {
     guard let previous,let current,previous.personID==current.personID,previous.name==current.name,
           previous.archiveRevision==current.archiveRevision,previous.groupConsistent==current.groupConsistent else{return false}
+    if previous.invitationID != nil || current.invitationID != nil {return previous==current}
     // Partial recognition can change which lines carry a hint.
     return current.groupConsistent || (previous.recognizedSupport==nil && current.recognizedSupport==nil)
 }
@@ -374,6 +375,9 @@ final class VoiceprintRecommendationService {
             if verdict.conflict {conflicts.insert(key)}
             if verdict.undecided {undecided.insert(key)}
             values[key]=verdict.candidate
+            if verdict.candidate==nil,!verdict.conflict,!verdict.undecided,shown[key]==nil,manualNames[key]==nil {
+                values[key]=matcher.rollCallQuestion(key)
+            }
         }
         return (values,conflicts,undecided)
     }
@@ -403,14 +407,15 @@ final class VoiceprintRecommendationService {
     }
     // Runs once a launch and is a no-op once names agree. Reads names here, asks
     // the people source off this queue, then applies against what is current.
-    func alignNames(resolve:@escaping([String],@escaping([String:String]?)->Void)->Void,done:@escaping(Bool)->Void) {
+    func alignNames(resolve:@escaping([String],@escaping(MeetingPersonLookup?)->Void)->Void,done:@escaping(Bool)->Void) {
         queue.async {
             guard let names=try? {()throws->[String]? in try self.load();return try self.store.load()?.knownPeople.map(\.name)}() else{DispatchQueue.main.async{done(false)};return}
-            resolve(names) { resolved in
+            resolve(names) { lookup in
                 self.queue.async {
                     do {
-                        guard let resolved,let old=try self.store.load() else{throw ProfileStoreError.invalid}
-                        let next=try archiveAligningVoiceNames(old,resolved:resolved,domain:self.store.domain)
+                        guard let lookup,let old=try self.store.load() else{throw ProfileStoreError.invalid}
+                        self.matcher.addresses=lookup.addresses
+                        let next=try archiveAligningVoiceNames(old,resolved:lookup.resolved,domain:self.store.domain)
                         guard next.revision != old.revision else{DispatchQueue.main.async{done(false)};return}
                         try self.store.save(next,expectedRevision:old.revision)
                         self.matcher.archive=next;self.loaded=true
@@ -557,6 +562,7 @@ extension Delegate {
             // those IDs does not relabel an already consistent speaker.
             if old != next && !sameVoiceHeading(old,next) {changed.insert(key)}
             voiceprintCandidates[key]=next
+            if next?.invitationID != nil {continue}
             if naming.reconcileAutoVoiceprint(key:key,candidate:next,conflictingEvidence:conflicts.contains(key)) {namesChanged=true;changed.insert(key)}
         }
         if namesChanged {persistSessionNames();markAllTranscriptParentsDirty();reloadLibraryAfterVoiceprintNameWrite(onlyThisMeeting:true)}
@@ -623,17 +629,28 @@ extension Delegate {
     func cancelPendingVoiceprintMemory() {voiceprintManagementOwner.voiceprintService?.cancelPendingMemory(session:activeSession)}
     func voiceprintRecommendation(for key:SessionSpeakerKey)->VoiceprintRecommendation? {
         guard naming.name(speaker:key)==nil,!naming.autoNameIsSuppressed(key) else{return nil}
-        if let candidate=voiceprintCandidates[key] {return candidate}
+        if let candidate=voiceprintCandidates[key] {return candidate.invitationID==nil ? candidate:nil}
         guard let saved=naming.voiceSuggestion(for:key),
               let archive=voiceprintManagementOwner.voiceprintSuggestionArchive,
               archive.revision==saved.archiveRevision,
               archive.people.contains(where:{$0.id==saved.personID && $0.enabled && $0.name==saved.name}) else{return nil}
         return VoiceprintRecommendation(personID:saved.personID,name:saved.name,archiveRevision:saved.archiveRevision,evidenceCount:saved.support.count,support:saved.support,groupConsistent:false,recognizedSupport:saved.recognizedSupport)
     }
+    // A handoff describes only the supported reply, never a whole diarization slot.
+    func invitationQuestion(_ key:SessionSpeakerKey,segments:[String])->VoiceprintRecommendation? {
+        guard naming.name(speaker:key)==nil,!naming.autoNameIsSuppressed(key),
+              let q=voiceprintCandidates[key],q.invitationID != nil,
+              q.support.contains(where:{segments.contains($0.id)}) else{return nil}
+        return q
+    }
     func voiceprintHint(_ turn:ReadingTurn)->String {
         guard !turn.parts.contains(where:{naming.displayName(segment:$0.0) != nil}) else{return ""}
         let keys=Set(turn.parts.compactMap{naming.key(segment:$0.0) ?? SessionSpeakerKey.from($0.1)})
-        guard keys.count==1,let key=keys.first,let candidate=voiceprintRecommendation(for:key) else{return ""}
+        guard keys.count==1,let key=keys.first else{return ""}
+        if let question=invitationQuestion(key,segments:turn.parts.map{$0.0}) {
+            return " · 可能是"+question.name+"（点名后接话）"
+        }
+        guard let candidate=voiceprintRecommendation(for:key) else{return ""}
         if !candidate.groupConsistent,candidate.recognizedSupport != nil {
             let supported=Set(candidate.support.map(\.id))
             guard turn.parts.contains(where:{supported.contains($0.0)}) else{return ""}

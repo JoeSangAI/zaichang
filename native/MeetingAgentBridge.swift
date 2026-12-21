@@ -169,6 +169,7 @@ final class MeetingAgentController: NSObject {
             guard let owner = self?.owner else { return [] }
             return (owner.workspaceOwner ?? owner).meetingExportItems()
         }
+        panel.speakerColors = owner.speakerColors
         panel.speakerOfSegment = { [weak self] id in
             guard let owner = self?.owner, let turn = owner.readingTurns().first(where: { $0.id == id || $0.parts.contains { $0.0 == id } }) else { return nil }
             return owner.readingTurnLabel(turn)

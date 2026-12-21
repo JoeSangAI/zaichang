@@ -79,16 +79,10 @@ enum MeetingVisualStyle {
     static let nameFont=textFont(14,weight:.semibold)
     static let auxiliaryFont=textFont(12)
     static var reducesMotion:Bool {NSWorkspace.shared.accessibilityDisplayShouldReduceMotion}
-    static let speakerHex:[UInt32]=[0x3F5F8A,0x3E7A64,0x9A6229,0x6E5A8C,0x9C4A5F]
+    static let speakerHex:[UInt32]=[0x3F5F8A,0x3E7A64,0x9A6229,0x6E5A8C,0x9C4A5F,0x006C7C,0xAC4726,0x626B26,0x50499A,0x8C407B]
     // Lift each dark avatar only as far as white text's 4.5:1 limit permits.
-    static let darkSpeakerHex:[UInt32]=[0x496C99,0x407E68,0xA16A30,0x7B6599,0xAA536A]
+    static let darkSpeakerHex:[UInt32]=[0x496C99,0x407E68,0xA16A30,0x7B6599,0xAA536A,0x037989,0xB55232,0x717930,0x655EB0,0xA24F8D]
     static let speakerPalette=zip(speakerHex,darkSpeakerHex).map{color($0.0,$0.1)}
-    static func speakerColor(_ token:String?)->NSColor {
-        guard let token,!token.isEmpty else{return faint}
-        var hash:UInt64=1469598103934665603
-        for byte in token.utf8 {hash=(hash^UInt64(byte))&*1099511628211}
-        return speakerPalette[Int(hash%UInt64(speakerPalette.count))]
-    }
     static func speakerInitial(_ name:String)->String {
         let trimmed=name.trimmingCharacters(in:.whitespacesAndNewlines)
         if trimmed.hasPrefix("发言人"),let digit=trimmed.last(where:{$0.isNumber}) {return String(digit)}
@@ -157,6 +151,44 @@ final class MeetingVoiceMark:NSView {
     }
 }
 
+/// Shared by one meeting document and its overview. Keep assigned slots when
+/// a live transcript is re-ordered, or its most frequent speaker changes.
+final class MeetingSpeakerColors {
+    private var slots=[String:Int]()
+    private var usage=Array(repeating:0,count:MeetingVisualStyle.speakerPalette.count)
+
+    func reset() {
+        slots.removeAll()
+        usage=Array(repeating:0,count:usage.count)
+    }
+
+    func color(_ name:String?)->NSColor {
+        guard let key=name?.trimmingCharacters(in:.whitespacesAndNewlines),!key.isEmpty else{return MeetingVisualStyle.faint}
+        // A combined heading in the summary is not an additional person.
+        if key.hasSuffix(" · 同时发言") {return MeetingVisualStyle.muted}
+        let colors=MeetingVisualStyle.speakerPalette
+        if let slot=slots[key] {return colors[slot]}
+        // Retain the original five preferences. Only resolve collisions, and
+        // distribute repeats evenly once every colour has been used.
+        var hash:UInt64=1469598103934665603
+        for byte in key.utf8 {hash=(hash^UInt64(byte))&*1099511628211}
+        let least=usage.min()!
+        var slot=Int(hash%UInt64(min(5,colors.count)))
+        while usage[slot] != least {slot=(slot+1)%colors.count}
+        slots[key]=slot
+        usage[slot]+=1
+        return colors[slot]
+    }
+
+    func avatar(_ name:String,diameter:CGFloat=22)->NSImage {
+        let initial=MeetingVisualStyle.speakerInitial(name)
+        if name.hasPrefix("发言人 "),Int(name.dropFirst(4)) != nil {
+            return MeetingVisualStyle.speakerAvatar(initial,color:MeetingVisualStyle.muted,diameter:diameter,dashed:true)
+        }
+        return MeetingVisualStyle.speakerAvatar(initial,color:color(name),diameter:diameter)
+    }
+}
+
 final class MeetingEmptyLabel:NSTextField {
     weak var voiceMark:NSView?
     override var isHidden:Bool {didSet {voiceMark?.isHidden=isHidden}}
@@ -166,6 +198,14 @@ func meetingVisualStyleContrastChecks()throws->Int {
     guard MeetingVisualStyle.whiteTextContrastByState.values.allSatisfy({$0>=4.5}) else {
         throw Failure(code:"meeting_visual_white_text_contrast")
     }
+    let colors=MeetingSpeakerColors()
+    let numbered=MeetingVisualStyle.speakerPalette.indices.map{"发言人 "+String($0+1)}
+    let assigned=numbered.map{colors.color($0)}
+    guard assigned.count>=10,Set(assigned.map{ObjectIdentifier($0)}).count==assigned.count,
+          numbered.indices.reversed().allSatisfy({colors.color(numbered[$0]) === assigned[$0]}),
+          colors.color(nil) === MeetingVisualStyle.faint,
+          Set(MeetingVisualStyle.speakerHex).count==assigned.count,
+          Set(MeetingVisualStyle.darkSpeakerHex).count==assigned.count else{throw Failure(code:"meeting_speaker_color_collision")}
     let pairs=MeetingVisualStyle.speakerHex+MeetingVisualStyle.darkSpeakerHex
     guard pairs.allSatisfy({MeetingVisualStyle.contrastRatio(foreground:0xFFFFFF,background:$0)>=4.5}),
           MeetingVisualStyle.contrastRatio(foreground:0x6B6E76,background:0xF3F1EC)>=4.5,

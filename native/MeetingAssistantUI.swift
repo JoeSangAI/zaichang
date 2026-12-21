@@ -167,7 +167,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     var savedVoicePass:(cacheID:String,session:String,generation:Int,revision:Int,token:UUID)?
     let voiceCheckJob=SpeakerRefinementJob(timeout:MeetingVoiceCheck.helperTimeout);var voiceCheckPending:DispatchWorkItem?;var voiceCheckRunning:String?;var lastLiveVoiceCheck=Date.distantPast
     var savedVoiceRecognitionExecutorOverride:((SavedVoiceRecognitionRequest,UUID,@escaping(UUID,Result<Data,Error>)->Void)->Void)?
-    var workerInput:FileHandle?;var activeSession:String?;var identitySnapshot:[String:Any]?;var humanIdentityAuthorized=false;var identityBusy=false;var profileStore:ProfileArchiveStore?;var balanceState=BalanceSnapshotState();var balanceCredentials:BalanceCredentials?;var balancePermission=false;var lastWorkerManual:[String:String]=[:]
+    var workerInput:FileHandle?;var activeSession:String? {didSet {if activeSession != oldValue {speakerColors.reset()}}}
+    let speakerColors=MeetingSpeakerColors()
+    var identitySnapshot:[String:Any]?;var humanIdentityAuthorized=false;var identityBusy=false;var profileStore:ProfileArchiveStore?;var balanceState=BalanceSnapshotState();var balanceCredentials:BalanceCredentials?;var balancePermission=false;var lastWorkerManual:[String:String]=[:]
     var pausedTailStates:[String:String]=[:];var pausedTailRevision:Int?;var lastRecordingControlRevision = -1
     var recordingControlTimeout:DispatchWorkItem?;var recordingControlTimeoutSeconds=3.0
     var meetingDocumentGeneration=0 {didSet {if oldValue != meetingDocumentGeneration {cancelMeetingMinutes()}}};var newMeetingRequested=false;var newMeetingSaveInFlight=false
@@ -1253,6 +1255,9 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         }
         if type=="asr_replay",let ids=event["discard_segment_ids"] as? [String] {
             voiceprintService?.discard(ids)
+            for (key,hint) in voiceprintCandidates where hint.invitationID.map(ids.contains)==true {
+                voiceprintCandidates.removeValue(forKey:key);refreshVoiceprintHeading(key)
+            }
             for id in ids {if let item=segments[id],let key=SessionSpeakerKey.from(item) {voiceprintCandidates.removeValue(forKey:key);refreshVoiceprintHeading(key)}}
             let namesRevision=naming.correctionRevision
             var changedParents=Set<String>()
@@ -1527,6 +1532,12 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         return [key.session,key.source,key.epoch,key.identity].joined(separator:"\u{001F}")
     }
     func readingTurnLabel(_ turn:ReadingTurn)->String {
+        readingTurnSpeakers(turn).label
+    }
+    func readingTurnSpeakers(_ turn:ReadingTurn)->(label:String,people:[String]) {
+        func single(_ label:String)->(String,[String]) {
+            (label,["待确认","多人重叠","多人同时发言","句内说话人变化"].contains(label) ? []:[label])
+        }
         let manualNames=Set(turn.parts.compactMap{part in
             naming.displayName(segment:part.0).flatMap{$0.origin == .manual ? $0.value:nil}
         })
@@ -1534,12 +1545,12 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         // belongs to that person's turn; only an unowned overlap labels it.
         if let overlap=turn.parts.first(where:{part in let speaker=part.1["speaker"] as? [String:Any] ?? [:];return speaker["basis"] as? String=="multiple" && speaker["reason"] as? String=="overlap" && readingIdentity(part.0,part.1)==nil}) {
             if manualNames.count==1 && turn.parts.allSatisfy({naming.displayName(segment:$0.0)?.origin == .manual}) {
-                return manualNames.first!
+                return single(manualNames.first!)
             }
-            return SpeakerReviewIndex.simultaneousTitle(item:overlap.1,session:activeSession ?? "",names:naming) ?? "多人重叠"
+            return SpeakerReviewIndex.simultaneousSpeakers(item:overlap.1,session:activeSession ?? "",names:naming) ?? single("多人重叠")
         }
-        if let known=turn.parts.first(where:{readingIdentity($0.0,$0.1) != nil}) {return speakerLabel(known.0,known.1)}
-        return speakerLabel(turn.id,turn.item)
+        if let known=turn.parts.first(where:{readingIdentity($0.0,$0.1) != nil}) {return single(speakerLabel(known.0,known.1))}
+        return single(speakerLabel(turn.id,turn.item))
     }
     func readingTurns(_ parents:[String]?=nil)->[ReadingTurn] {
         if parents==nil && dirtyTranscriptParents.isEmpty && !fullTranscriptRefreshPending && incrementalTranscript.trackedParentCount==segments.count {return incrementalTranscript.allTurns()}
@@ -1660,10 +1671,10 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     }
     func renderedBlock(_ turn:ReadingTurn)->TranscriptRenderedBlock {
         let item=turn.item,key=turn.id
-        let originalLabel=readingTurnLabel(turn)
+        let (originalLabel,people)=readingTurnSpeakers(turn)
         // Keep the reading surface quiet. Evidence and per-fragment correction
         // remain available on the header/underlined text and in original export.
-        let unresolved=["待确认","多人重叠","多人同时发言","句内说话人变化"].contains(originalLabel)
+        let unresolved=people.isEmpty
         let speaker=unresolved ? (originalLabel=="待确认" ? "未识别 · 是谁？":originalLabel):originalLabel
         let hint=unresolved ? "":voiceprintHint(turn)
         let text=NSMutableAttributedString(string:"");var partRanges:[String:NSRange]=[:]
@@ -1677,15 +1688,18 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
         let start=TranscriptTimeline.start(item)
         let relative=TranscriptTimeline.timestamp(start)
         let absolute=absoluteTime?.display(start)
-        let colorKey=unresolved ? nil:originalLabel
-        let tint=MeetingVisualStyle.speakerColor(colorKey)
         let header=NSMutableParagraphStyle();header.paragraphSpacingBefore=20;header.paragraphSpacing=4;header.lineBreakMode = .byCharWrapping
         header.minimumLineHeight=26
-        let tooltip=readingTurnLabel(turn)+(turn.uncertain ? " · 部分发言归属未定":"")+" · "+audioSourceLabel(item)+" · "+relative+(absolute.map{" · "+$0} ?? "")
+        let tooltip=originalLabel+(turn.uncertain ? " · 部分发言归属未定":"")+" · "+audioSourceLabel(item)+" · "+relative+(absolute.map{" · "+$0} ?? "")
         let headerStart=text.length
-        let avatar=NSTextAttachment();avatar.image=MeetingVisualStyle.speakerAvatar(unresolved ? "?":MeetingVisualStyle.speakerInitial(speaker),color:tint)
-        avatar.bounds=NSRect(x:0,y:-6,width:24,height:24)
-        text.append(NSAttributedString(attachment:avatar))
+        // Bound the width on narrow windows. The title still names everyone.
+        let faces=unresolved ? [MeetingVisualStyle.speakerAvatar("?",color:MeetingVisualStyle.faint)] :
+            people.prefix(2).map{speakerColors.avatar($0)}
+        for face in faces {
+            let avatar=NSTextAttachment();avatar.image=face
+            avatar.bounds=NSRect(x:0,y:-6,width:24,height:24)
+            text.append(NSAttributedString(attachment:avatar))
+        }
         let base:[NSAttributedString.Key:Any]=[.paragraphStyle:header,.toolTip:tooltip]
         text.append(NSAttributedString(string:"  "+speaker,attributes:base.merging([.font:MeetingVisualStyle.nameFont,.foregroundColor:unresolved ? MeetingVisualStyle.muted:MeetingVisualStyle.ink]){$1}))
         // Clicking a name renames that person, including what they say next.
@@ -2663,7 +2677,17 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate,NSTextField
     }
     @MainActor static func main() async {
         RuntimeConfiguration.applyMeetingZone()
-        if CommandLine.arguments.contains("--update-probe") {print(AppUpdater.current);exit(0)}
+        if CommandLine.arguments.contains("--update-probe") {
+            if CommandLine.arguments.contains("--speaker-colors") {
+                do {
+                    _ = try meetingVisualStyleContrastChecks()
+                    try checkLiveSpeakerInputs()
+                    print("speaker-colors-ok")
+                }
+                catch {exit(1)}
+            } else {print(AppUpdater.current)}
+            exit(0)
+        }
         // The offline checks share one preference domain between runs, and a check that fails exits without
         // putting the learning switch back. Every check starts from "never chosen" and sets what it needs.
         if Bundle.main.object(forInfoDictionaryKey:"OfflineQA") as? Bool==true,CommandLine.arguments.count>=2,CommandLine.arguments[1].hasSuffix("-self-test") {

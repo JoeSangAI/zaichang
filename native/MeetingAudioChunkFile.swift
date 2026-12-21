@@ -14,6 +14,18 @@ import Darwin
 enum MeetingAudioChunkFile {
     static let sealedBytes=320000
     static let sampleRate=16000
+
+    /// RecordingJournal publishes the new file before writing its first packet.
+    /// On the raw mic track that checkpoint can last the whole ten seconds.
+    /// The marker covers no audio. Keep every other entry for normal validation.
+    static func voiceChunks(_ chunks:[[String:Any]],manifest:[String:Any],written:Int,live:Bool)->ArraySlice<[String:Any]> {
+        guard live,manifest["ended"] as? Bool==false,written>0,written%2==0,
+              let tail=chunks.last,tail["index"] as? Int==chunks.count-1,
+              tail["bytes"] as? Int==0,tail["start_sample"] as? Int==written/2,
+              tail["sha256"]==nil else{return chunks[...]}
+        return chunks.dropLast()
+    }
+
     /// Matches both stored forms of a chunk name, e.g. `mic-000012.pcm` or `mic-000012.flac`.
     static let suffixPattern="-[0-9]{6}\\.(?:pcm|flac)$"
 

@@ -71,6 +71,20 @@ func meetingAudioChunkChecks(base:URL)throws->[String] {
     let crashed=try folder(),crashAudio=signal(700_000,seed:11)
     let unfinished=try record(crashed,"mic-raw",crashAudio,finish:false);_ = unfinished
     try expect(fm.fileExists(atPath:chunk(crashed,"mic-raw",1,"flac").path),"flac_check_crash_fixture")
+    // Replay the checkpoint published just after opening the raw microphone tail.
+    let journal=try manifest(crashed,"mic-raw")
+    let head=Array((journal["chunks"] as! [[String:Any]]).prefix(2))
+    let boundary=head.reduce(0){$0+($1["bytes"] as! Int)}
+    let marker:[String:Any]=["index":head.count,"start_sample":boundary/2,"bytes":0]
+    var checkpoint=journal
+    checkpoint["chunks"]=head+[marker];checkpoint["written_bytes"]=boundary
+    let reader=MeetingAcousticRefinement.Audio(crashed,1000,true)
+    reader.manifests["mic-raw"]=checkpoint
+    try expect(try reader.window("mic-raw",9,12).count==48_000,"live_voice_empty_tail_blocks_prior_audio")
+    try expect(try expectFailure{_=try reader.window("mic-raw",19,21)}=="acoustic_window_missing","live_voice_reads_beyond_checkpoint")
+    checkpoint["ended"]=true;reader.manifests["mic-raw"]=checkpoint
+    try expect(try expectFailure{_=try reader.window("mic-raw",9,12)}=="acoustic_audio_invalid","sealed_voice_accepted_empty_tail")
+    checks.append("live_voice_reads_sealed_prefix_during_chunk_rollover")
     let tail=Data(repeating:3,count:4_800)
     let handle=try FileHandle(forWritingTo:chunk(crashed,"mic-raw",2,"pcm"));try handle.seekToEnd();try handle.write(contentsOf:tail);try handle.close()
     let recovered=try recoverInterruptedSessionCache(at:crashed)

@@ -146,11 +146,15 @@ struct SpeakerReviewIndex {
     }
 
     static func simultaneousTitle(item:[String:Any],session:String,names:SessionNames)->String? {
+        simultaneousSpeakers(item:item,session:session,names:names)?.label
+    }
+
+    static func simultaneousSpeakers(item:[String:Any],session:String,names:SessionNames)->(label:String,people:[String])? {
         guard let participants=simultaneousParticipants(item:item,session:session,names:names) else{return nil}
-        let titles=participants.compactMap{names.displayName(speaker:$0)?.value}
-        guard !titles.isEmpty else{return nil}
-        let uniqueTitles=Array(NSOrderedSet(array:titles)) as? [String] ?? titles
-        return uniqueTitles.count==1 ? uniqueTitles[0] : uniqueTitles.joined(separator:"、")+" · 同时发言"
+        var seen=Set<String>()
+        let titles=participants.compactMap{names.displayName(speaker:$0)?.value}.filter{seen.insert($0).inserted}
+        guard let first=titles.first else{return nil}
+        return (titles.count==1 ? first : titles.joined(separator:"、")+" · 同时发言",titles)
     }
 
     private static func confirmedSharedName(_ keys:[SessionSpeakerKey],names:SessionNames)->String? {

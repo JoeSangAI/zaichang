@@ -210,7 +210,16 @@ def resolve_names(names, *, module_path=None, focus_root=None, rows=None, ontolo
                 if len(found) == 1:
                     resolved[name] = next(iter(found))
                 break
-    return dict(schema=1, status='ok', resolved=resolved)
+    # Reuse this snapshot for local roll-call questions. Return only unique
+    # forms of people already in the caller's voice bank, never the directory.
+    known = set(names) | set(resolved.values())
+    addresses = {}
+    for form, people in owners.items():
+        if len(people) == 1 and 2 <= len(form) <= 4 and form.isalpha():
+            person = next(iter(people))
+            if person in known and form != person.casefold() and not (terms.get(form, set()) - {person}):
+                addresses[form] = person
+    return dict(schema=1, status='ok', resolved=resolved, addresses=addresses if len(addresses) <= 512 else {})
 
 
 def main():

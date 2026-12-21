@@ -137,7 +137,8 @@ enum SavedVoiceRecognition {
             let first=Int(((start-(trackOrigin-origin))*16000).rounded())*2,last=Int(((end-(trackOrigin-origin))*16000).rounded())*2
             guard first>=0,last>first,last<=written else{throw Failure(code:"saved_voice_audio_missing")}
             var cursor=0,pcm=Data()
-            for (index,chunk) in chunks.enumerated() {
+            let readable=MeetingAudioChunkFile.voiceChunks(chunks,manifest:manifest,written:written,live:true)
+            for (index,chunk) in readable.enumerated() {
                 guard chunk["index"] as? Int==index,let bytes=chunk["bytes"] as? Int,bytes>0,bytes<=320000,bytes%2==0 else{throw Failure(code:"saved_voice_manifest_invalid")}
                 let next=cursor+bytes;defer{cursor=next}
                 guard next>first,cursor<last else{continue}

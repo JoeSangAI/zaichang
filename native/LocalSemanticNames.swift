@@ -9,6 +9,75 @@ struct SemanticNameEvidence:Codable,Equatable {
 struct SessionSemanticName:Codable,Equatable {
     let key:SessionSpeakerKey;let name:String;let support:[SemanticNameEvidence]
 }
+/// A host inviting somebody to speak is not a self-introduction. This cue
+/// can only corroborate a separate acoustic match for a subsequent response.
+struct MeetingRollCall {
+    let parent:String
+    let caller:SessionSpeakerKey
+    let start:Double
+    let personID:String
+    // Require an explicit transfer of the floor. Match the address in
+    // either position; a directory match alone never constitutes a handoff.
+    private static let addressToken=#"(\p{Han}{2,4}?|[\p{Latin}][\p{Latin}'’-]{1,23})"#
+    private static let invitations=[
+        #"^(?:(?:好的?|那|来|下一位|接下来|下面)[，,。 ]+)?"# + addressToken + #"[，,、：: ]*(?:(?:哎|嗯|啊|呃)[，, ]*)?(?:你(?:先|也)?(?:来(?:吧|一下)?|说(?:一下|说)?|讲(?:一下|讲)?|汇报(?:一下)?)|轮到你了|到你了|你呢|请(?:你)?(?:讲|说|汇报))(?:[，,。！？!? ]|$)"#,
+        #"^(?:(?:接下来|下面|现在)[，, ]*)?(?:有请|请|轮到|交给|下一位是)\s*"# + addressToken + #"(?:来|发言|分享|说|讲|汇报|接着|[，,。！？!? ]|$)"#,
+        #"^(?:over to|let['’]s hear from|next up is)\s+"# + addressToken + #"(?:[,.!? ]|$)"#,
+        #"^"# + addressToken + #"[, ]+(?:over to you|your turn|go ahead|you['’]re next)(?:[,.!? ]|$)"#
+    ].compactMap{try? NSRegularExpression(pattern:$0,options:.caseInsensitive)}
+    static func address(_ raw:String)->String? {
+        let text=raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard text.count<=300 else{return nil}
+        for invitation in invitations {
+            if let match=invitation.firstMatch(in:text,range:NSRange(text.startIndex...,in:text)),
+               let range=Range(match.range(at:1),in:text) {return String(text[range])}
+        }
+        return nil
+    }
+    static func resolve(_ heard:String,people:[VoiceprintPerson],addresses:[String:String])->String? {
+        func sound(_ text:String)->String {
+            (text.applyingTransform(.toLatin,reverse:false) ?? text).folding(options:[.diacriticInsensitive,.caseInsensitive],locale:Locale(identifier:"zh_CN"))
+        }
+        let spoken=sound(heard)
+        let matches=people.filter{person in
+            guard person.enabled else{return false}
+            let name=person.name
+            return name==heard || addresses[heard.lowercased()]==name || sound(name)==spoken ||
+                (heard.count==2 && (3...4).contains(name.count) && sound(String(name.suffix(2)))==spoken)
+        }
+        return matches.count==1 ? matches[0].id:nil
+    }
+    static func withdrawn(_ text:String)->Bool {
+        text.range(of:#"(先+叫|不对|等一下|等一等|先别|换一个|等会儿|actually|hold on|never mind)"#,options:[.regularExpression,.caseInsensitive]) != nil
+    }
+    static func cue(_ event:[String:Any],heard:String,people:[VoiceprintPerson],addresses:[String:String])->Self? {
+        let boundary=TranscriptTimeline.speakerRuns(event).first ?? event
+        guard event["final"] as? Bool==true,event["end_time_known"] as? Bool==true,
+              (event["quality_flags"] as? [String] ?? []).isEmpty,
+              let id=event["segment_id"] as? String,let text=event["text"] as? String,
+              !withdrawn(text),
+              let start=event["start"] as? Double,start.isFinite,
+              let caller=SessionSpeakerKey.from(boundary),boundary["reading_echo_of"]==nil,
+              let person=resolve(heard,people:people,addresses:addresses),
+              let end=boundary["end"] as? Double,end.isFinite,end>start else{return nil}
+        return Self(parent:id,caller:caller,start:end,personID:person)
+    }
+}
+
+/// The last checkpoint and the handoff wording from an actual live meeting,
+/// without a recording, transcript or person identifier.
+func checkLiveSpeakerInputs()throws {
+    let bytes=MeetingAudioChunkFile.sealedBytes
+    for n in [1,127] {
+        let rows=(0...n).map{["index":$0,"bytes":$0==n ? 0:bytes,"start_sample":$0*(bytes/2)] as [String:Any]}
+        guard MeetingAudioChunkFile.voiceChunks(rows,manifest:["ended":false],written:bytes*n,live:true).count==n,
+              MeetingAudioChunkFile.voiceChunks(rows,manifest:["ended":true],written:bytes*n,live:true).count==rows.count else{throw Failure(code:"live_speaker_chunks")}
+    }
+    guard MeetingRollCall.withdrawn("不，先先叫叫那个"),
+          MeetingRollCall.address("组长，哎，你先来吧。")=="组长",
+          MeetingRollCall.address("我改天带你去见一下组长。")==nil else{throw Failure(code:"live_speaker_inputs")}
+}
+
 struct LocalSemanticNames {
     private struct Intro {let key:SessionSpeakerKey;let name:String;let ref:SemanticNameEvidence}
     private var introductions:[String:Intro]=[:]

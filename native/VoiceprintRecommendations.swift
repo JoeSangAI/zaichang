@@ -277,6 +277,18 @@ final class VoiceprintCentroidTable {
             return (id,voiceprintDot(total,vector)/norm)
         }.sorted{$0.score>$1.score}
     }
+    // Score without access to text, names, or the expected answer. A
+    // dissimilar span or a competing voice makes the entire reply ineligible.
+    func replyWinner(_ vectors:[[Double]],excludingSession session:String)->String? {
+        guard vectors.count>=3 else{return nil}
+        let center=voiceprintCentre(vectors)
+        guard vectors.allSatisfy({voiceprintDot($0,center)>=voiceprintGroupOutlierFloor}) else{return nil}
+        let ranked=scores(center,excludingSession:session)
+        guard let best=ranked.first,best.score>=voiceprintCrossSceneThreshold,
+              best.score-(ranked.dropFirst().first?.score ?? 0)>=voiceprintCrossSceneMargin,
+              vectors.allSatisfy({scores($0,excludingSession:session).first?.id==best.id}) else{return nil}
+        return best.id
+    }
     func scores(_ vector:[Double],excludingSession:String)->[VoiceprintGroupCentroidScore] {
         order.compactMap { id -> VoiceprintGroupCentroidScore? in
             guard let sessions=sums[id] else{return nil}
@@ -382,6 +394,8 @@ struct VoiceprintRecommendation:Equatable {
     let support:[VoiceprintEvidenceRef]
     let groupConsistent:Bool
     let recognizedSupport:[VoiceprintEvidenceRef]?
+    // A roll-call question is live UI only. Never persist or learn from it.
+    var invitationID:String?=nil
     init(personID:String,name:String,archiveRevision:Int,evidenceCount:Int,support:[VoiceprintEvidenceRef]=[],groupConsistent:Bool=true,recognizedSupport:[VoiceprintEvidenceRef]?=nil) {
         self.personID=personID;self.name=name;self.archiveRevision=archiveRevision;self.evidenceCount=evidenceCount;self.support=support;self.groupConsistent=groupConsistent;self.recognizedSupport=recognizedSupport
     }
@@ -447,10 +461,14 @@ struct VoiceprintMatcher {
     private var byID:[String:SessionSpeakerKey]=[:]
     private var byParent:[String:Set<String>]=[:]
     private var ignored=Set<SessionSpeakerKey>()
+    var addresses:[String:String]=[:]
+    private var invitation:MeetingRollCall?
+    private var latestVoiceTime=0.0
     private(set) var session:String?
-    mutating func reset(session:String?) {self.session=session;evidence=[:];byID=[:];byParent=[:];ignored=[]}
+    mutating func reset(session:String?) {self.session=session;evidence=[:];byID=[:];byParent=[:];ignored=[];invitation=nil;latestVoiceTime=0}
     mutating func dismiss(_ key:SessionSpeakerKey) {ignored.insert(key)}
     mutating func remove(_ id:String) {
+        if invitation?.parent==id {invitation=nil}
         if let children=byParent.removeValue(forKey:id) {for child in children where child != id {remove(child)}}
         if let key=byID.removeValue(forKey:id) {evidence[key]?.removeAll{$0.id==id}}
     }
@@ -470,15 +488,53 @@ struct VoiceprintMatcher {
         guard event["session"] as? String==session,let parent=event["segment_id"] as? String else{return []}
         var changed=Set<SessionSpeakerKey>()
         for id in (byParent[parent] ?? []).union([parent]) {if let key=byID[id] {changed.insert(key)}}
+        let previous=invitation
         remove(parent)
+        if event["final"] as? Bool==true,let end=event["end"] as? Double,end.isFinite {
+            latestVoiceTime=max(latestVoiceTime,end)
+            if let text=event["text"] as? String,let start=event["start"] as? Double,
+               start >= (invitation?.start ?? 0),let source=event["source_id"] as? String,isTranscriptAudioTrack(source) {
+                // A later call, including an unresolved redirect, supersedes the last one.
+                if let heard=MeetingRollCall.address(text) {
+                    invitation=MeetingRollCall.cue(event,heard:heard,people:archive?.people ?? [],addresses:addresses)
+                } else if let cue=invitation,source==cue.caller.source,MeetingRollCall.withdrawn(text) {invitation=nil}
+            }
+            if let cue=invitation,latestVoiceTime-cue.start>75 {invitation=nil}
+        }
+        // Another responder or a revised turn can invalidate an earlier question.
         var children=Set<String>()
         for item in VoiceprintEvidence.events(from:event,domain:domain) {
             changed.formUnion(observe(item,domain:domain))
             if let id=item["segment_id"] as? String,byID[id] != nil {children.insert(id)}
         }
+        if previous?.parent != invitation?.parent || previous?.parent==parent {
+            changed.formUnion(evidence.keys)
+        } else if let cue=invitation,changed.contains(where:{cue.caller.sameScope($0) && cue.caller != $0}) {
+            changed.formUnion(evidence.keys.filter{cue.caller.sameScope($0)})
+        }
         if !children.isEmpty {byParent[parent]=children}
         byParent=byParent.filter{$0.value.contains(where:{byID[$0] != nil})}
         return changed
+    }
+    /// A question only, after the usual recognizer abstains. A short
+    /// acknowledgement is not a handoff. Require three independent windows
+    /// from the first different voice and a clear lead over the full bank.
+    func rollCallQuestion(_ key:SessionSpeakerKey)->VoiceprintRecommendation? {
+        guard let cue=invitation,key.sameScope(cue.caller),key != cue.caller,
+              !ignored.contains(key),let archive,let rows=evidence[key],
+              let person=archive.people.first(where:{$0.enabled && $0.id==cue.personID}) else{return nil}
+        let reply=rows.filter{$0.start>=cue.start && $0.end<=cue.start+75}.sorted{$0.start<$1.start}
+        guard reply.count>=3,let first=reply.first,first.start-cue.start<=25,
+              !evidence.contains(where:{other,spans in
+                  other.sameScope(key) && other != key && other != cue.caller &&
+                      spans.contains{$0.start>=cue.start && $0.start<=reply[2].end}
+              }) else{return nil}
+        let table=centroids.table(for:archive)
+        guard table.replyWinner(reply.map(\.vector),excludingSession:key.session)==person.id else{return nil}
+        var question=VoiceprintRecommendation(personID:person.id,name:person.name,archiveRevision:archive.revision,
+            evidenceCount:reply.count,support:reply.prefix(8).map{VoiceprintEvidenceRef(id:$0.id,revision:$0.revision)},groupConsistent:false)
+        question.invitationID=cue.parent
+        return question
     }
     func recommendation(_ key:SessionSpeakerKey)->VoiceprintRecommendation? {
         guard key.session==session,!ignored.contains(key),let archive,let rows=evidence[key],rows.count>=3 else{return nil}

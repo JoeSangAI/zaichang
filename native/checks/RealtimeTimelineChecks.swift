@@ -178,6 +178,14 @@ import Foundation
     try check(overlapRows.count==2 && view.speakerLabel(overlapRows[0].0,overlapRows[0].1)=="测试人物甲" &&
               view.speakerLabel(overlapRows[1].0,overlapRows[1].1)=="测试人物甲、测试人物乙 · 同时发言" &&
               view.output.string.contains("测试人物甲、测试人物乙 · 同时发言"),"genuine_named_overlap_only_labels_its_own_turn")
+    guard let together=view.readingTurns(["real-overlap"]).first(where:{view.readingTurnSpeakers($0).people.count==2}) else{throw Failure(code:"named_overlap_missing")}
+    let paired=view.renderedBlock(together).attributed
+    let pairedNames=view.readingTurnSpeakers(together).people
+    try check(pairedNames==["测试人物甲","测试人物乙"] && paired.length>2 &&
+              (0..<2).allSatisfy{index in
+                  let face=(paired.attribute(.attachment,at:index,effectiveRange:nil) as? NSTextAttachment)?.image
+                  return face?.tiffRepresentation==view.speakerColors.avatar(pairedNames[index]).tiffRepresentation && face != nil
+              },"named_overlap_uses_individual_avatars_in_title_order")
     // A manual word-run correction survives a later model merge and reload.
     let anchored=makeView();var anchoredEvent=split;anchoredEvent["word_spans"]=[["start":175.0,"end":177.0,"text":"第一位说完，"],["start":177.0,"end":179.0,"text":"第二位接着说。"]]
     anchored.receive(anchoredEvent);anchored.naming.set(segment:runID,name:"已确认人物")

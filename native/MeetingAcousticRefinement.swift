@@ -66,7 +66,8 @@ enum MeetingAcousticRefinement {
             let lo=Int(((start-(at-origin))*16000).rounded())*2,hi=Int(((end-(at-origin))*16000).rounded())*2
             guard lo>=0,hi<=written,hi>lo else{throw Failure(code:"acoustic_window_missing")}
             var bytes=Data(),cursor=0
-            for (index,chunk) in chunks.enumerated() {
+            let readable=MeetingAudioChunkFile.voiceChunks(chunks,manifest:m,written:written,live:allowUnsealed)
+            for (index,chunk) in readable.enumerated() {
                 guard chunk["index"] as? Int==index,let count=chunk["bytes"] as? Int,count>0,count<=320000,count%2==0 else{throw Failure(code:"acoustic_audio_invalid")}
                 let next=cursor+count;defer{cursor=next};guard next>lo,cursor<hi else{continue}
                 let name=source+String(format:"-%06d.pcm",index);let data:Data
@@ -78,7 +79,7 @@ enum MeetingAcousticRefinement {
                 }
                 bytes.append(data[max(0,lo-cursor)..<min(count,hi-cursor)])
             }
-            guard bytes.count==hi-lo else{throw Failure(code:"acoustic_window_missing")}
+            guard cursor==written,bytes.count==hi-lo else{throw Failure(code:"acoustic_window_missing")}
             return bytes.withUnsafeBytes { buffer in let p=buffer.bindMemory(to:UInt8.self);return stride(from:0,to:p.count,by:2).map{Float(Int16(bitPattern:UInt16(p[$0]) | UInt16(p[$0+1])<<8))/32768} }
         }
         func bounds(_ source:String)->(Double,Double)? {

@@ -453,6 +453,7 @@ final class MeetingAgentPanel: NSView {
         if let window { alert.beginSheetModal(for: window, completionHandler: apply) } else { apply(alert.runModal()) }
     }
     /// Who said a transcript line, by the overview's segment ID; set by the bridge.
+    var speakerColors = MeetingSpeakerColors()
     var speakerOfSegment: ((String) -> String?)?
     /// The time shown beside an agenda entry, as the transcript shows it.
     var timeOfSegment: ((String) -> String?)?
@@ -670,7 +671,7 @@ final class MeetingAgentPanel: NSView {
                 if !owner.isEmpty && text.hasPrefix(owner) { text = String(text.dropFirst(owner.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ：:，,")) }
                 let start = rich.length
                 if !owner.isEmpty {
-                    let face = NSTextAttachment(); face.image = MeetingVisualStyle.speakerAvatar(MeetingVisualStyle.speakerInitial(owner), color: MeetingVisualStyle.speakerColor(owner), diameter: 20)
+                    let face = NSTextAttachment(); face.image = speakerColors.avatar(owner, diameter: 20)
                     face.bounds = NSRect(x: 0, y: -5, width: 20, height: 20)
                     let avatar = NSMutableAttributedString(attachment: face); avatar.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: avatar.length))
                     rich.append(avatar); rich.append(NSAttributedString(string: "  ", attributes: [.paragraphStyle: style]))
@@ -708,11 +709,12 @@ final class MeetingAgentPanel: NSView {
         if shares.count > 1 {
             header("谁说得多", nil)
             let width = max(120, lineWidth - 4)
+            let tints = shares.map { speakerColors.color($0.0 == Self.unknownSpeaker ? nil : $0.0) }
             let bar = NSImage(size: NSSize(width: width, height: 8), flipped: false) { rect in
                 var x: CGFloat = 0
                 for (index, share) in shares.enumerated() {
                     let w = index == shares.count - 1 ? rect.width - x : (rect.width * share.1).rounded()
-                    MeetingVisualStyle.speakerColor(share.0 == Self.unknownSpeaker ? nil : share.0).setFill()
+                    tints[index].setFill()
                     NSBezierPath(rect: NSRect(x: x, y: 0, width: max(0, w - 2), height: rect.height)).fill(); x += w
                 }
                 return true
@@ -722,8 +724,8 @@ final class MeetingAgentPanel: NSView {
             let line = NSMutableAttributedString(attachment: attachment); line.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: line.length))
             rich.append(line); rich.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: style]))
             let legend = NSMutableAttributedString()
-            for share in shares {
-                legend.append(NSAttributedString(string: "● ", attributes: [.font: MeetingVisualStyle.textFont(10), .foregroundColor: MeetingVisualStyle.speakerColor(share.0 == Self.unknownSpeaker ? nil : share.0)]))
+            for (index, share) in shares.enumerated() {
+                legend.append(NSAttributedString(string: "● ", attributes: [.font: MeetingVisualStyle.textFont(10), .foregroundColor: tints[index]]))
                 legend.append(NSAttributedString(string: "\(share.0) \(Int((share.1 * 100).rounded()))%    ", attributes: [.font: MeetingVisualStyle.textFont(12), .foregroundColor: muted]))
             }
             let legendStyle = NSMutableParagraphStyle(); legendStyle.lineSpacing = 4

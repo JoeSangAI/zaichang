@@ -137,6 +137,7 @@ func voiceprintAutomaticFrozenFeatureReplay(archiveURL:URL,featureDirectory:URL,
 // Group-centroid identity: synthetic geometry where every span alone stays
 // below the per-span gate, but the group's mean voice is clearly one person.
 func voiceprintGroupCentroidChecks()throws->[String] {
+    try checkLiveSpeakerInputs()
     let domain="synthetic_model_output",time="2026-10-15T12:00:00Z"
     var checks:[String]=[]
     func check(_ value:Bool,_ name:String)throws {guard value else{throw Failure(code:name)};checks.append(name)}
@@ -172,6 +173,29 @@ func voiceprintGroupCentroidChecks()throws->[String] {
     try check(matcher(archive([a,b]),rows(2)).suggestion(key)==nil,"group_centroid_needs_three_spans")
     let single=person("单场甲",["m1"],unit([(0,1)]))
     try check(matcher(archive([single,b]),rows(4)).suggestion(key)==nil,"single_meeting_reference_cannot_name_by_group_centroid")
+    // Reuse the single-meeting case. A handoff may only produce a question
+    // about the responding voice. It never changes the identity verdict.
+    do {
+        var live=matcher(archive([single,b]),Array(rows(4).dropFirst()))
+        live.addresses=["组长":single.name]
+        var call:[String:Any]=["session":key.session,"segment_id":"handoff","revision":1,
+            "source_id":key.source,"epoch":key.epoch,"start":0.0,"end":1.0,"final":true,"end_time_known":true,
+            "speaker":["basis":"anonymous_cluster","cluster_id":1,"source_id":key.source,"epoch":key.epoch],
+            "text":"组长，哎，你先来吧。"]
+        _=live.observeParent(call,domain:domain)
+        let question=live.rollCallQuestion(key)
+        try check(question?.personID==single.id && question?.groupConsistent==false &&
+                  question?.recognizedSupport==nil && live.suggestion(key)==nil,"invited_voice_is_a_question_only")
+        let host=SessionSpeakerKey(session:key.session,source:key.source,epoch:key.epoch,identity:"slot:1")
+        try check(live.rollCallQuestion(host)==nil,"invitation_does_not_name_host")
+        call["text"]="组乙，你先来吧。"
+        _=live.observeParent(call,domain:domain)
+        try check(live.rollCallQuestion(key)==nil,"invitation_cannot_override_voice")
+        call["text"]="组长，你呢？不，先叫别人。"
+        _=live.observeParent(call,domain:domain)
+        try check(live.rollCallQuestion(key)==nil && MeetingRollCall.address("我改天带你去见一下组长。")==nil,
+                  "withdrawn_invitation_and_mention_do_not_suggest")
+    }
     let sameSession=person("同场甲",["m1",key.session],unit([(0,1)]))
     try check(matcher(archive([sameSession,b]),rows(4)).suggestion(key)==nil,"query_meeting_references_do_not_count_as_a_second_meeting")
     let close=person("近似乙",["m1","m3"],unit([(0,0.95),(2,0.31)]))
@@ -255,6 +279,21 @@ func voiceprintGroupFrozenReplay(archiveURL:URL,featureDirectory:URL)throws->[St
             }
         }
         out[name]=["rows":rows.count,"strict":strict,"group":group]
+    }
+    // Leave each real meeting out. Measure just the acoustic gate on a
+    // contiguous first reply, without manufacturing any textual invitations.
+    if let rows=groups["A"] {
+        let table=VoiceprintCentroidTable(archive:archive)
+        var tested=0,correct=0,wrong=0
+        for (key,lines) in Dictionary(grouping:rows,by:\.key) {
+            let reply=lines.map(\.sample).sorted{$0.start<$1.start}.prefix(3)
+            guard reply.count==3,reply.last!.end-reply.first!.start<=75 else{continue}
+            tested+=1
+            if let winner=table.replyWinner(reply.map(\.vector),excludingSession:key.session) {
+                if "person:"+winner==key.identity {correct+=1}else{wrong+=1}
+            }
+        }
+        out["handoff_acoustics"]=["tested":tested,"correct":correct,"wrong":wrong]
     }
     out["live"]=voiceprintVerdictReplay(archive:archive,rows:groups["B"] ?? [])
     return out

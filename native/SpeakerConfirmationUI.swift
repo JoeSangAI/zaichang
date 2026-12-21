@@ -43,6 +43,7 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
     // What was clicked. A live turn can start with someone else's or nobody's
     // words, so the turn's first part says nothing about this person.
     private var openedSegment=""
+    private var invitation:VoiceprintRecommendation?
     // Opened from a line in the transcript rather than from the avatar row.
     private var fromLine=false
     // The voice behind the line, kept while the box is narrowed to the line.
@@ -84,11 +85,18 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
             quickCandidate=candidate;quickKey=key
         }
         selectedPerson=owner.naming.personReference(segment:segment)
-        let guess=quickCandidate?.name ?? owner.naming.displayName(segment:segment)?.editableValue ?? ""
+        if !wholeSpeaker || fromLine,let key=owner.naming.key(segment:segment),
+           segmentIDs.allSatisfy({owner.naming.displayName(segment:$0)==nil}),
+           let question=owner.invitationQuestion(key,segments:segmentIDs) {
+            invitation=question
+            let supported=Set(question.support.map(\.id))
+            segmentIDs=segmentIDs.filter{supported.contains($0)}
+        }
+        let guess=quickCandidate?.name ?? invitation?.name ?? owner.naming.displayName(segment:segment)?.editableValue ?? ""
         field.stringValue=owner.confirmationDrafts[draftKey] ?? guess;openedText=guess
         if field.stringValue != selectedPerson?.name {selectedPerson=nil}
         // Lines already given to someone else keep their names when the voice is named.
-        if wholeSpeaker,quickCandidate==nil,!groupIDs.isEmpty {speakerKey=owner.naming.key(segment:segment)}
+        if wholeSpeaker,quickCandidate==nil,invitation==nil,!groupIDs.isEmpty {speakerKey=owner.naming.key(segment:segment)}
         // One box for every way in: hear the line, say who it is. The field starts
         // with the best guess or the current name. Enter, 确认 or a name below saves.
         let root=MeetingDocumentView();root.translatesAutoresizingMaskIntoConstraints=false
@@ -376,6 +384,12 @@ final class SpeakerConfirmationController:NSObject,NSTextFieldDelegate,NSPopover
         guard let owner,confirm.isEnabled,owner.activeSession==session,owner.currentCacheID==openedCache,owner.meetingDocumentGeneration==documentGeneration else{return}
         guard quickCandidate==nil || currentQuickContext else{return}
         if let editor=field.currentEditor() as? NSTextView,editor.hasMarkedText(){showQuickStatus("还在输入拼音，选好字再确认。");return}
+        if let q=invitation,q.name==field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines) {
+            guard let key=owner.naming.key(segment:openedSegment),
+                  let current=owner.invitationQuestion(key,segments:segmentIDs),
+                  current.personID==q.personID,current.name==q.name,current.invitationID==q.invitationID,
+                  Set(segmentIDs).isSubset(of:Set(current.support.map(\.id))) else{showQuickStatus("候选已变化，请重新打开。");return}
+        }
         let ids=quickCandidate != nil ? groupIDs:segmentIDs,voice=speakerKey ?? (quickCandidate != nil ? quickKey:nil)
         // A name the user is typing does not depend on the suggestion it replaces.
         if let candidate=quickCandidate,let key=quickKey,!quickEditing {

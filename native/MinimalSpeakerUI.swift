@@ -936,7 +936,7 @@ private final class MinimalSpeakerReviewController:NSObject,NSWindowDelegate,NST
 
     private func avatar(_ key:SessionSpeakerKey,name:String?,diameter:CGFloat)->NSView {
         let initial=name.map{MeetingVisualStyle.speakerInitial($0)} ?? MeetingVisualStyle.speakerInitial(owner?.naming.displayLabel(speaker:key) ?? "?")
-        let image=MeetingVisualStyle.speakerAvatar(initial,color:MeetingVisualStyle.speakerColor(name),diameter:diameter,dashed:name==nil)
+        let image=MeetingVisualStyle.speakerAvatar(initial,color:owner?.speakerColors.color(name) ?? MeetingVisualStyle.faint,diameter:diameter,dashed:name==nil)
         let view=NSImageView(image:image);view.translatesAutoresizingMaskIntoConstraints=false
         NSLayoutConstraint.activate([view.widthAnchor.constraint(equalToConstant:diameter),view.heightAnchor.constraint(equalToConstant:diameter)])
         return view
@@ -1765,7 +1765,7 @@ extension Delegate {
             button.identifier=NSUserInterfaceItemIdentifier(id);button.toolTip=title+" · 点一下改名";button.setAccessibilityLabel(title);return button
         }
         for (name,id) in named.prefix(6) {
-            strip.addArrangedSubview(chip(name,id,avatar:MeetingVisualStyle.speakerAvatar(MeetingVisualStyle.speakerInitial(name),color:MeetingVisualStyle.speakerColor(name)),tint:MeetingVisualStyle.ink))
+            strip.addArrangedSubview(chip(name,id,avatar:speakerColors.avatar(name),tint:MeetingVisualStyle.ink))
         }
         if named.count>6 {let more=NSTextField(labelWithString:"等 \(named.count) 人");more.font = .systemFont(ofSize:12);more.textColor=MeetingVisualStyle.muted;strip.addArrangedSubview(more)}
         if let first=unnamed.first {

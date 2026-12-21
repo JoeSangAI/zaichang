@@ -71,6 +71,8 @@ func decodeSharedPersonCandidates(_ data:Data) throws->[SharedPersonCandidate] {
 
 // Query-only service. This owns no binding: the UI must require a deliberate
 // candidate selection and confirmation before persisting SharedPersonReference.
+typealias MeetingPersonLookup=(resolved:[String:String],addresses:[String:String])
+
 final class SharedPersonIdentityService {
     private let root:String,pythonExecutable:String
     private let lock=NSLock()
@@ -84,7 +86,7 @@ final class SharedPersonIdentityService {
         if let process,process.isRunning {process.terminate()}
     }
     // The one authoritative spelling of each name that has exactly one; nil if the source is unavailable.
-    func resolveNames(_ names:[String],completion:@escaping([String:String]?)->Void) {
+    func resolveNames(_ names:[String],completion:@escaping(MeetingPersonLookup?)->Void) {
         let script=URL(fileURLWithPath:root,isDirectory:true).appendingPathComponent("shared_people.py"),python=pythonExecutable
         DispatchQueue.global(qos:.utility).async {
             guard let list=try? JSONSerialization.data(withJSONObject:names),let argument=String(data:list,encoding:.utf8) else{completion(nil);return}
@@ -99,7 +101,8 @@ final class SharedPersonIdentityService {
             let data=pipe.fileHandleForReading.readDataToEndOfFile();process.waitUntilExit();deadline.cancel()
             guard process.terminationStatus==0,let object=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],object["status"] as? String=="ok",
                   let resolved=object["resolved"] as? [String:String],resolved.values.allSatisfy({sharedPersonTextValid($0,limit:80)}) else{completion(nil);return}
-            completion(resolved)
+            let addresses=object["addresses"] as? [String:String] ?? [:]
+            completion((resolved,addresses))
         }
     }
     // An owner's confirmation that 在场 wrote this person's name as `heard`, sent back to the
